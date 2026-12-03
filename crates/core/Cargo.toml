@@ -15,7 +15,6 @@ default = ["std", "sqlite"]
 std = [
   "argon2/std",
   "blake3/std",
-  "ed25519-dalek/std",
   "serde_json/std",
   "hex/std",
   "bip39/std",

@@ -21,7 +21,7 @@ sha2 = { version = "0.11", default-features = false }
 # HMAC-SHA256 for AWS SigV4 (already in the tree through hkdf).
 hmac = { version = "0.13", default-features = false }
 blake3 = "1"
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
