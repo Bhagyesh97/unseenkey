@@ -69,6 +69,55 @@ fn xchacha20poly1305_ietf_vector() {
 }
 
 #[derive(Deserialize)]
+struct FrozenSealed {
+    name: String,
+    key_hex: String,
+    nonce_hex: String,
+    aad_hex: String,
+    plaintext_hex: String,
+    sealed_hex: String,
+}
+
+#[derive(Deserialize)]
+struct FrozenFile {
+    vectors: Vec<FrozenSealed>,
+}
+
+/// Ciphertexts written by earlier builds must keep opening, and sealing the
+/// same input must keep producing the same bytes, so stored vaults survive
+/// upgrades of the AEAD crate.
+#[test]
+fn xchacha20poly1305_frozen_ciphertexts() {
+    let file: FrozenFile =
+        serde_json::from_str(include_str!("vectors/xchacha20poly1305_frozen.json")).unwrap();
+    assert!(!file.vectors.is_empty());
+    for v in file.vectors {
+        let key = SecretBytes::new(h(&v.key_hex));
+        let nonce: [u8; aead::NONCE_LEN] = h(&v.nonce_hex).try_into().unwrap();
+        let aad = h(&v.aad_hex);
+        let plaintext = h(&v.plaintext_hex);
+        let expected = h(&v.sealed_hex);
+        assert_eq!(
+            expected.len(),
+            plaintext.len() + aead::TAG_LEN,
+            "{}",
+            v.name
+        );
+
+        let stored = aead::Sealed {
+            nonce,
+            ciphertext: expected.clone(),
+        };
+        let opened = aead::open(&key, &aad, &stored).unwrap();
+        assert_eq!(opened.expose(), plaintext.as_slice(), "{}", v.name);
+
+        let resealed =
+            aead::seal_with_nonce(&key, &nonce, &aad, &SecretBytes::new(plaintext)).unwrap();
+        assert_eq!(resealed.ciphertext, expected, "{}", v.name);
+    }
+}
+
+#[derive(Deserialize)]
 struct HkdfVector {
     ikm_hex: String,
     salt_hex: String,
