@@ -46,7 +46,7 @@ pub fn seal_with_nonce(
     let c = cipher(key)?;
     let ct = c
         .encrypt(
-            XNonce::from_slice(nonce),
+            &XNonce::from(*nonce),
             Payload {
                 msg: plaintext.expose(),
                 aad,
@@ -65,7 +65,7 @@ pub fn open(key: &SecretBytes, aad: &[u8], sealed: &Sealed) -> Result<SecretByte
     let c = cipher(key)?;
     let pt = c
         .decrypt(
-            XNonce::from_slice(&sealed.nonce),
+            &XNonce::from(sealed.nonce),
             Payload {
                 msg: &sealed.ciphertext,
                 aad,
@@ -113,6 +113,33 @@ mod tests {
         let mut sealed = seal(&key, b"", &SecretBytes::from("hello")).unwrap();
         sealed.ciphertext[0] ^= 0x01;
         assert_eq!(open(&key, b"", &sealed).unwrap_err(), CryptoError::Decrypt);
+    }
+
+    #[test]
+    fn short_ciphertext_fails() {
+        let key = SecretBytes::random(KEY_LEN);
+        for len in [0, 1, TAG_LEN - 1] {
+            let sealed = Sealed {
+                nonce: [0u8; NONCE_LEN],
+                ciphertext: alloc::vec![0u8; len],
+            };
+            assert_eq!(open(&key, b"", &sealed).unwrap_err(), CryptoError::Decrypt);
+        }
+    }
+
+    #[test]
+    fn tampered_tag_or_nonce_fails() {
+        let key = SecretBytes::random(KEY_LEN);
+        let sealed = seal(&key, b"", &SecretBytes::from("hello")).unwrap();
+        let mut bad_tag = sealed.clone();
+        *bad_tag.ciphertext.last_mut().unwrap() ^= 0x80;
+        assert_eq!(open(&key, b"", &bad_tag).unwrap_err(), CryptoError::Decrypt);
+        let mut bad_nonce = sealed;
+        bad_nonce.nonce[NONCE_LEN - 1] ^= 0x01;
+        assert_eq!(
+            open(&key, b"", &bad_nonce).unwrap_err(),
+            CryptoError::Decrypt
+        );
     }
 
     #[test]
