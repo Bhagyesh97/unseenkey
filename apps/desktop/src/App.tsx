@@ -8,6 +8,7 @@ import { Approvals } from "./pages/Approvals";
 import { Activity } from "./pages/Activity";
 import { Agents } from "./pages/Agents";
 import { Settings } from "./pages/Settings";
+import { Setup, setupDone } from "./pages/Setup";
 import { openReleases, progressText, useUpdater } from "./updates";
 import { who } from "./words";
 
@@ -29,10 +30,10 @@ const I = {
 const TABS: { id: Tab; label: string; icon: ReactElement }[] = [
   { id: "projects", label: "Projects", icon: I.folder },
   { id: "secrets", label: "Keys", icon: I.key },
-  { id: "handles", label: "Agent access", icon: I.handle },
+  { id: "handles", label: "Access", icon: I.handle },
   { id: "approvals", label: "Approvals", icon: I.approve },
   { id: "activity", label: "Activity", icon: I.activity },
-  { id: "agents", label: "Agents", icon: I.agents },
+  { id: "agents", label: "AI tools", icon: I.agents },
   { id: "settings", label: "Settings", icon: I.settings },
 ];
 
@@ -44,6 +45,9 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const updater = useUpdater();
+  // The first-run setup. It opens by itself for a vault with nothing in it
+  // that has not been through it, and stays until finished or closed.
+  const [setup, setSetup] = useState(false);
   const [restarting, setRestarting] = useState(false);
   // A pending "it is you?" question from an action that needs the owner.
   const [ownerAsk, setOwnerAsk] = useState<{ resolve: (password: string | null) => void } | null>(null);
@@ -67,6 +71,8 @@ export function App() {
       const s = await api.status();
       setStatus(s);
       setError(null);
+      // Waiting approvals are read whenever the vault is open, also when it
+      // was opened for a tool and this app still shows its locked screen.
       if (s.daemon && !s.daemon.locked) {
         setApprovals(await api.approvals());
       } else {
@@ -118,17 +124,29 @@ export function App() {
     return () => clearTimeout(id);
   }, [toast]);
 
-  const unlocked = !!status?.daemon && !status.daemon.locked;
+  // With keys kept ready for AI tools, the service opens the vault by itself
+  // when a tool needs a key. That does not open this app: its pages show only
+  // once you have confirmed it is you.
+  const stayReady = status?.daemon?.ready === "on";
+  const unlocked = !!status?.daemon && !status.daemon.locked && (!stayReady || !!status.owner);
 
-  const lockNow = useCallback(async () => {
+  const vaultId = status?.daemon?.vault_id;
+  const empty = status?.daemon?.secrets === 0;
+  useEffect(() => {
+    if (unlocked && empty && vaultId && !setupDone(vaultId)) setSetup(true);
+  }, [unlocked, empty, vaultId]);
+
+  // `everything` stops the tools too, until you unlock. Otherwise, with keys
+  // kept ready, only this app locks.
+  const lockNow = useCallback(async (everything = false) => {
     setError(null);
     try {
-      await api.lock();
+      await api.lock(stayReady && !everything);
     } catch (e) {
       setError(`Lock failed: ${(e as Error).message}`);
     }
     await refresh();
-  }, [refresh]);
+  }, [refresh, stayReady]);
 
   return (
     <div className="app">
@@ -173,7 +191,7 @@ export function App() {
             <button
               key={t.id}
               className={`nav-item ${tab === t.id ? "active" : ""}`}
-              onClick={() => setTab(t.id)}
+              onClick={() => { setSetup(false); setTab(t.id); }}
               disabled={!unlocked}
             >
               {t.icon}
@@ -184,9 +202,9 @@ export function App() {
         </nav>
         <div className="sidebar-foot">
           <div className={`dot ${unlocked ? "ok" : status?.daemon ? "warn" : "off"}`} />
-          <span className="grow" style={{ flex: 1 }}>{status?.daemon ? (unlocked ? "Vault unlocked" : "Vault locked") : "Daemon off"}</span>
+          <span className="grow" style={{ flex: 1 }}>{status?.daemon ? (unlocked ? "Vault unlocked" : stayReady ? "Locked, tools can use keys" : "Vault locked") : "Not running"}</span>
           {unlocked && (
-            <button className="small" title="Lock the vault now" onClick={() => void lockNow()}>
+            <button className="small" title={stayReady ? "Lock this app. Your AI tools can still use keys." : "Lock the vault now"} onClick={() => void lockNow()}>
               Lock
             </button>
           )}
@@ -226,9 +244,11 @@ export function App() {
           </div>
         )}
         {!status ? (
-          <div className="muted">Connecting to the daemon…</div>
+          <div className="muted">Starting Unseenkey…</div>
         ) : !unlocked ? (
-          <Gate status={status} onDone={refresh} />
+          <Gate status={status} onDone={refresh} waiting={approvals.length} onStop={() => lockNow(true)} />
+        ) : setup ? (
+          <Setup status={status} onClose={() => setSetup(false)} onChange={refresh} />
         ) : (
           <>
             {tab === "projects" && (
@@ -246,7 +266,7 @@ export function App() {
             )}
             {tab === "activity" && <Activity tick={tick} />}
             {tab === "agents" && <Agents />}
-            {tab === "settings" && <Settings status={status} onLock={lockNow} updater={updater} />}
+            {tab === "settings" && <Settings status={status} onLock={lockNow} onChange={refresh} onSetup={() => setSetup(true)} updater={updater} />}
           </>
         )}
       </main>

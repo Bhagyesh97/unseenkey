@@ -15,7 +15,7 @@ What it does (slice 1):
 - approvals: live prompts (Allow once / Allow always for this rule / Deny) with
   a system notification; the window is brought to the front on a request
 - activity: audit log viewer with hash-chain verification
-- agents: one-click MCP install for Claude Code, Claude Desktop, Cursor, Windsurf
+- agents: one-click MCP install for Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, Codex
 - `.env` guard: scan and fix a project's `.env`
 - tray icon: Open, Lock vault, Quit; closing the window hides it to the tray
 - Windows Hello unlock (slice 2): enable in Settings; the unlock screen then

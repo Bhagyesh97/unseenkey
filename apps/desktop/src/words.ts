@@ -6,6 +6,8 @@ const TOOLS: Record<string, string> = {
   "claude-desktop": "Claude Desktop",
   cursor: "Cursor",
   windsurf: "Windsurf",
+  vscode: "VS Code",
+  codex: "Codex",
 };
 
 /** Who did it: "Claude Code", "an app on this computer", or the handle's label. */
@@ -111,6 +113,8 @@ export function lockWords(reason?: unknown): string {
       return "when the computer went to sleep";
     case "request":
       return "by you";
+    case "view":
+      return "for you; your AI tools could still use keys";
     case "canary":
       return "because a tripwire key was used";
     case "anomaly":

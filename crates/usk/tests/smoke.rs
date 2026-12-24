@@ -1863,3 +1863,75 @@ fn an_account_id_stays_in_the_env_file() {
     let o = usk(&vault, &["ls"], "");
     assert!(!out(&o).contains("twilio-sid"), "{}", out(&o));
 }
+
+/// The stay-ready unlock, with the real seal of the operating system.
+#[cfg(windows)]
+#[test]
+fn ready_opens_the_vault_for_tools_and_not_for_the_owner_s_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault.db");
+    let _stop = StopDaemon(&vault);
+    let o = usk(&vault, &["init", "--profile", "light"], PW);
+    assert!(o.status.success(), "{}", err(&o));
+    let value = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+    let o = usk(
+        &vault,
+        &["add", "openai", "--stdin"],
+        &format!("{PW}{value}\n"),
+    );
+    assert!(o.status.success(), "{}", err(&o));
+
+    // Off to begin with; turning it on asks for the password.
+    let o = usk(&vault, &["ready"], "");
+    assert!(out(&o).contains("Stay ready: off"), "{}", out(&o));
+    let o = usk(&vault, &["ready", "on"], "");
+    assert!(!o.status.success(), "on without the password must fail");
+    let o = usk(&vault, &["ready", "on"], PW);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("Stay ready: on"), "{}", out(&o));
+    assert!(out(&o).contains("What this costs"), "{}", out(&o));
+    let sealed = std::fs::read(dir.path().join("ready.bin")).unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains(value));
+
+    // A new service: no password, and the tools' commands work.
+    let o = usk(&vault, &["daemon", "stop"], "");
+    assert!(o.status.success(), "{}", err(&o));
+    let o = usk(&vault, &["ls"], "");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("openai"), "{}", out(&o));
+    let o = usk(&vault, &["status"], "");
+    assert!(out(&o).contains("ready:   on"), "{}", out(&o));
+
+    // Seeing the key still needs the owner.
+    let o = usk(&vault, &["reveal", "openai", "--yes"], "");
+    assert!(!o.status.success(), "reveal without the password must fail");
+    assert!(!out(&o).contains(value));
+    let o = usk(&vault, &["reveal", "openai", "--yes"], PW);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), value);
+
+    // `usk lock` is meant: it stays locked, across a restart too.
+    let o = usk(&vault, &["lock"], "");
+    assert!(o.status.success(), "{}", err(&o));
+    let o = usk(&vault, &["ls"], "");
+    assert!(!o.status.success(), "a held vault must not open");
+    let o = usk(&vault, &["daemon", "stop"], "");
+    assert!(o.status.success(), "{}", err(&o));
+    let o = usk(&vault, &["ls"], "");
+    assert!(
+        !o.status.success(),
+        "a held vault must not open after a restart"
+    );
+    let o = usk(&vault, &["ls"], PW);
+    assert!(o.status.success(), "{}", err(&o));
+
+    // Off again: the file is gone and a restart needs the password.
+    let o = usk(&vault, &["ready", "off"], PW);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("Stay ready: off"), "{}", out(&o));
+    assert!(!dir.path().join("ready.bin").exists());
+    let o = usk(&vault, &["daemon", "stop"], "");
+    assert!(o.status.success(), "{}", err(&o));
+    let o = usk(&vault, &["ls"], "");
+    assert!(!o.status.success(), "off: a restart needs the password");
+}

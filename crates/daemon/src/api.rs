@@ -145,6 +145,10 @@ pub struct Status {
     pub lock_on_session_lock: bool,
     /// Whether AI tools may add keys (MCP `store_secret`).
     pub mcp_allow_store: bool,
+    /// The stay-ready unlock: `on` (a locked vault opens when a tool needs a
+    /// key), `held` (on, but locked by the owner or an incident until the
+    /// owner unlocks), `off`, or `unsupported` on this platform.
+    pub ready: &'static str,
     /// Audit events that could not be written since the daemon started
     /// (disk full, file locked or damaged). 0 is the healthy value.
     pub audit_lost: u64,
@@ -165,6 +169,7 @@ pub async fn status(State(s): State<Arc<AppState>>) -> ApiResult<Status> {
         lock_on_sleep: settings.lock_on_sleep,
         lock_on_session_lock: settings.lock_on_session_lock,
         mcp_allow_store: settings.mcp_allow_store,
+        ready: s.ready.state(&v),
         audit_lost: s.audit_lost(),
     }))
 }
@@ -448,6 +453,30 @@ pub async fn unlock(
             return Err(e.into());
         }
     };
+    // The owner is here: a lock that was being held for them is over.
+    s.ready.release();
+    let settings = after_unlock(&s, v, method);
+    // Unlocking proved the owner is here: the same call hands out the owner
+    // token, so the client that unlocked needs no second prompt.
+    let owner_token = s.issue_owner_token();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "owner_token": owner_token,
+        // `stored`, `adopted`, `reset` or `unsettled`: where the settings now
+        // in force came from.
+        "settings": settings,
+    })))
+}
+
+/// What every unlock does once the vault key is in memory, whoever opened
+/// it: the audit entry, the vault's own settings, the scrubber, the usage
+/// windows, the event. Returns where the settings now in force came from.
+/// Hands out no owner token; that is for the caller that proved the owner.
+pub(crate) fn after_unlock(
+    s: &Arc<AppState>,
+    mut v: tokio::sync::MutexGuard<'_, crate::state::DaemonVault>,
+    method: &str,
+) -> &'static str {
     if let Some(problem) = v.audit_head_problem() {
         tracing::warn!(
             ?problem,
@@ -459,7 +488,7 @@ pub async fn unlock(
         kinds::UNLOCK,
         serde_json::json!({ "method": method }),
     );
-    let settings = settle_settings(&s, &mut v);
+    let settings = settle_settings(s, &mut v);
     s.rebuild_scrubber(&v);
     // Per-minute and per-day windows live in memory; refill them from the log
     // so a restart does not hand a capped handle a fresh allowance.
@@ -471,17 +500,111 @@ pub async fn unlock(
         Err(e) => tracing::warn!(error = %e, "could not rebuild usage windows from the audit log"),
     }
     s.emit(Event::Unlocked);
-    tracing::info!("vault unlocked");
-    // Unlocking proved the owner is here: the same call hands out the owner
-    // token, so the client that unlocked needs no second prompt.
-    let owner_token = s.issue_owner_token();
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "owner_token": owner_token,
-        // `stored`, `adopted`, `reset` or `unsettled`: where the settings now
-        // in force came from.
-        "settings": settings,
-    })))
+    tracing::info!(method, "vault unlocked");
+    settings
+}
+
+/// `POST /v1/ready`: turn the stay-ready unlock on (see [`crate::ready`]).
+/// Owner only, on an unlocked vault: from here on the vault opens without
+/// the password, which is the owner's to decide.
+pub async fn ready_on(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    _body: axum::body::Bytes,
+) -> ApiResult<serde_json::Value> {
+    if !s.ready.available() {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "ready_unsupported",
+            "the stay-ready unlock is not available on this platform yet",
+        ));
+    }
+    if s.vault.lock().await.is_locked() {
+        return Err(VaultError::Locked.into());
+    }
+    require_owner(&s, &headers)?;
+    let mut v = s.vault.lock().await;
+    // One at a time: an earlier one is replaced, with its key.
+    let old: Vec<Id> = v
+        .key_wraps()
+        .iter()
+        .filter(|w| w.kind == crate::ready::KIND)
+        .map(|w| w.id)
+        .collect();
+    for id in old {
+        v.remove_key_wrap(&id)?;
+    }
+    let kek = SecretBytes::random(32);
+    let salt = unseenkey_core::crypto::random_array::<32>();
+    let label = "this computer, without asking";
+    let id = v.add_key_wrap(crate::ready::KIND, label, salt, &kek)?;
+    if let Err(e) = s.ready.store(&v.vault_id(), &id, kek.expose()) {
+        let _ = v.remove_key_wrap(&id);
+        tracing::warn!(error = %e, "stay-ready: the key could not be sealed or saved");
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ready_failed",
+            format!("the key could not be sealed to this user or saved: {e}"),
+        ));
+    }
+    s.ready.release();
+    s.audit_note(
+        &mut v,
+        kinds::UNLOCK_METHOD_ADDED,
+        serde_json::json!({ "id": id.to_hex(), "kind": crate::ready::KIND, "label": label }),
+    );
+    tracing::info!("stay-ready unlock turned on");
+    Ok(Json(
+        serde_json::json!({ "ok": true, "ready": s.ready.state(&v) }),
+    ))
+}
+
+/// `DELETE /v1/ready`: turn the stay-ready unlock off. Owner only, like any
+/// change to how the vault opens.
+pub async fn ready_off(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<serde_json::Value> {
+    if s.vault.lock().await.is_locked() {
+        return Err(VaultError::Locked.into());
+    }
+    require_owner(&s, &headers)?;
+    let mut v = s.vault.lock().await;
+    let old: Vec<Id> = v
+        .key_wraps()
+        .iter()
+        .filter(|w| w.kind == crate::ready::KIND)
+        .map(|w| w.id)
+        .collect();
+    for id in &old {
+        v.remove_key_wrap(id)?;
+        s.audit_note(
+            &mut v,
+            kinds::UNLOCK_METHOD_REMOVED,
+            serde_json::json!({ "id": id.to_hex(), "kind": crate::ready::KIND }),
+        );
+    }
+    s.ready.clear();
+    if !old.is_empty() {
+        tracing::info!("stay-ready unlock turned off");
+    }
+    Ok(Json(
+        serde_json::json!({ "ok": true, "ready": s.ready.state(&v) }),
+    ))
+}
+
+/// `POST /v1/ready/open`: for a client that found the vault locked and wants
+/// it open if the stay-ready mode allows, before it asks for a password. The
+/// opening itself happens on the way in (`guard::ready_gate`); this reports
+/// the result.
+pub async fn ready_open(
+    State(s): State<Arc<AppState>>,
+    _body: axum::body::Bytes,
+) -> ApiResult<serde_json::Value> {
+    let v = s.vault.lock().await;
+    Ok(Json(
+        serde_json::json!({ "locked": v.is_locked(), "ready": s.ready.state(&v) }),
+    ))
 }
 
 /// `POST /v1/confirm`: prove the owner is present without touching the lock
@@ -561,16 +684,31 @@ pub async fn confirm_owner(
 
 /// `POST /v1/lock`
 ///
-/// The body is taken even though it is ignored: a handler that answers while
+/// The body is always read: a handler that answers while
 /// request bytes are still unread makes hyper close the connection with data
 /// pending, and Windows then discards the response already sent to the
 /// client ("connection aborted"). Seen intermittently on CI.
+///
+/// `{"ready": "keep"}` is the owner closing their own view and leaving the
+/// stay-ready unlock as it is: the keys leave memory and every owner token
+/// dies, as with any lock, but the vault opens again when a tool needs a key.
+/// Without it, or with the mode off, the lock holds until the owner unlocks.
 pub async fn lock(
     State(s): State<Arc<AppState>>,
-    _body: axum::body::Bytes,
+    body: axum::body::Bytes,
 ) -> ApiResult<serde_json::Value> {
-    s.lock_vault("request").await;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let keep =
+        serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|b| b["ready"] == "keep");
+    let reason = if keep && s.ready.armed() && !s.ready.is_held() {
+        crate::ready::REASON_VIEW
+    } else {
+        "request"
+    };
+    s.lock_vault(reason).await;
+    let v = s.vault.lock().await;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "ready": s.ready.state(&v) }),
+    ))
 }
 
 /// `GET /v1/unlock-methods` — device unlock methods. Readable while locked:
@@ -635,6 +773,13 @@ pub async fn unlock_methods_add(
             "kind: use a-z, 0-9, _",
         ));
     }
+    if kind == crate::ready::KIND {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "the stay-ready unlock is turned on with POST /v1/ready",
+        ));
+    }
     let label = req.label.trim();
     if label.len() > 120 {
         return Err(ApiError::new(
@@ -677,7 +822,14 @@ pub async fn unlock_methods_remove(
         )
     })?;
     let mut v = s.vault.lock().await;
+    let was_ready = v
+        .key_wraps()
+        .iter()
+        .any(|w| w.id == id && w.kind == crate::ready::KIND);
     v.remove_key_wrap(&id)?;
+    if was_ready {
+        s.ready.clear();
+    }
     s.audit_note(
         &mut v,
         kinds::UNLOCK_METHOD_REMOVED,

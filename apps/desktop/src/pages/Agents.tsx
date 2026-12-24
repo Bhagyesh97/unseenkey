@@ -6,6 +6,8 @@ const CLIENTS = [
   { id: "claude-desktop", name: "Claude Desktop", how: "Writes claude_desktop_config.json." },
   { id: "cursor", name: "Cursor", how: "Writes ~/.cursor/mcp.json." },
   { id: "windsurf", name: "Windsurf", how: "Writes Windsurf's mcp_config.json." },
+  { id: "vscode", name: "VS Code", how: "Writes mcp.json in VS Code's user folder." },
+  { id: "codex", name: "Codex", how: "Writes ~/.codex/config.toml." },
 ];
 
 export function Agents() {
@@ -31,10 +33,10 @@ export function Agents() {
 
   return (
     <div className="single">
-      <header className="pane-head"><h2>AI agents</h2></header>
+      <header className="pane-head"><h2>AI tools</h2></header>
       <p>
-        Agents get their own identity and can <b>use</b> your secrets by name through the <code>call_api</code> tool. They never see a value; each
-        agent gets a handle per secret with the provider's least-privilege policy, and you can tighten or revoke it under Handles.
+        Connect the AI tools you use. A connected tool can ask Unseenkey to make requests with your keys, by name. It never receives a key. What
+        each tool may do is on the Access page, and you can tighten it or take it away there.
       </p>
       <div className="cards">
         {CLIENTS.map((c) => {
@@ -46,7 +48,7 @@ export function Agents() {
               {registered && <div className="muted small">last seen {ago(registered.last_seen_at)}</div>}
               <div className="actions">
                 <button className="primary small" disabled={busy === c.id} onClick={() => void install(c.id)}>
-                  {busy === c.id ? "Installing…" : registered ? "Reinstall" : "Install"}
+                  {busy === c.id ? "Connecting…" : registered ? "Connect again" : "Connect"}
                 </button>
               </div>
             </div>
@@ -54,7 +56,7 @@ export function Agents() {
         })}
       </div>
       {msg && <pre className="snippet">{msg}</pre>}
-      <p className="muted small">After installing, restart the client and ask it to "list my unseenkey secrets".</p>
+      <p className="muted small">After connecting, close the tool and open it again, then ask it: “list my Unseenkey secrets”.</p>
     </div>
   );
 }

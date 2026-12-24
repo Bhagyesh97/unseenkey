@@ -22,6 +22,8 @@ Name chosen 2026-09-30 after availability checks (see D-01 in [02](02-brainstorm
 | 12 | [Testing and security assurance](12-testing-and-assurance.md) | You are writing tests or preparing for an audit |
 | 13 | [Operations](13-operations.md) | You are deploying, running or responding to incidents |
 | 14 | [UX flows](14-ux-flows.md) | You are designing screens or the CLI experience |
+| 15 | [CLI logins](15-cli-logins.md) | You are working on the plan for Vercel, Wrangler, Supabase and `gh` logins (moved out of 0.2.0) |
+| 16 | [Team server](16-team-server.md) | You want the proposal for running the broker on a server for a team or for hired developers |
 
 ## One-paragraph summary
 

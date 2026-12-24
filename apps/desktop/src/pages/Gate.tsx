@@ -3,15 +3,35 @@ import { api, type Status } from "../api";
 import icon from "../assets/icon.png";
 
 /// Onboarding (create vault + recovery words) or unlock.
-export function Gate({ status, onDone }: { status: Status; onDone: () => Promise<void> }) {
+export function Gate({ status, onDone, waiting = 0, onStop }: { status: Status; onDone: () => Promise<void>; waiting?: number; onStop?: () => Promise<void> }) {
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [words, setWords] = useState<string[] | null>(null);
-  const [ack, setAck] = useState(false);
+  // Three of the words are asked for before going on: a tick box gets
+  // clicked without anything being written down.
+  const [quiz, setQuiz] = useState<number[] | null>(null);
+  const [answers, setAnswers] = useState<string[]>(["", "", ""]);
+  const startQuiz = () => {
+    const picks = new Set<number>();
+    while (picks.size < 3) picks.add(Math.floor(Math.random() * 24));
+    setQuiz([...picks].sort((a, b) => a - b));
+    setAnswers(["", "", ""]);
+    setErr(null);
+  };
+  const checkQuiz = () => {
+    if (!words || !quiz) return;
+    if (quiz.every((n, i) => answers[i].trim().toLowerCase() === words[n])) {
+      void onDone();
+    } else {
+      setQuiz(null);
+      setErr("That did not match. Here are the words again; check what you wrote down.");
+    }
+  };
   const [hello, setHello] = useState<boolean>(false);
   const helloTried = useRef(false);
+  const ready = status.daemon?.ready;
 
   const unlockWithHello = async () => {
     setErr(null);
@@ -73,6 +93,32 @@ export function Gate({ status, onDone }: { status: Status; onDone: () => Promise
     }
   };
 
+  if (words && quiz) {
+    return (
+      <div className="gate">
+        <div className="gate-brand"><img src={icon} alt="" /><div><b>Unseenkey</b><span>use keys, never see them</span></div></div>
+        <h1>Check your recovery phrase</h1>
+        <p>Type these three words from what you wrote down. This makes sure the phrase will work on the day you need it.</p>
+        {quiz.map((n, i) => (
+          <input
+            key={n}
+            autoFocus={i === 0}
+            spellCheck={false}
+            autoComplete="off"
+            placeholder={`Word ${n + 1}`}
+            value={answers[i]}
+            onChange={(e) => setAnswers((a) => a.map((v, j) => (j === i ? e.target.value : v)))}
+            onKeyDown={(e) => e.key === "Enter" && checkQuiz()}
+          />
+        ))}
+        <div className="actions">
+          <button className="primary" disabled={answers.some((a) => !a.trim())} onClick={checkQuiz}>Continue</button>
+          <button onClick={() => setQuiz(null)}>Show the words again</button>
+        </div>
+      </div>
+    );
+  }
+
   if (words) {
     return (
       <div className="gate wide">
@@ -87,12 +133,9 @@ export function Gate({ status, onDone }: { status: Status; onDone: () => Promise
             <li key={i}>{w}</li>
           ))}
         </ol>
-        <label className="check">
-          <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} /> I have written the
-          phrase down
-        </label>
-        <button className="primary" disabled={!ack} onClick={() => void onDone()}>
-          Continue
+        {err && <div className="err">{err}</div>}
+        <button className="primary" onClick={startQuiz}>
+          I have written them down
         </button>
       </div>
     );
@@ -122,8 +165,29 @@ export function Gate({ status, onDone }: { status: Status; onDone: () => Promise
   return (
     <div className="gate">
       <div className="gate-brand"><img src={icon} alt="" /><div><b>Unseenkey</b><span>use keys, never see them</span></div></div>
-      <h1>Unlock</h1>
-      <p>Your vault is locked. Tools and agents cannot use your keys until you unlock it.</p>
+      {ready === "on" ? (
+        <>
+          <h1>Locked for you</h1>
+          <p>
+            Your AI tools can still use your keys through Unseenkey, and they never see them. Unlock to see or change anything here.
+          </p>
+          {waiting > 0 && (
+            <div className="banner info">
+              {waiting === 1 ? "A tool is waiting for your answer." : `${waiting} requests are waiting for your answer.`} Unlock to allow or refuse.
+            </div>
+          )}
+        </>
+      ) : ready === "held" ? (
+        <>
+          <h1>Unlock</h1>
+          <p>Everything is stopped. Tools and agents cannot use your keys until you unlock, even though keys are normally kept ready for them.</p>
+        </>
+      ) : (
+        <>
+          <h1>Unlock</h1>
+          <p>Your vault is locked. Tools and agents cannot use your keys until you unlock it.</p>
+        </>
+      )}
       <input
         type="password"
         placeholder="Vault password"
@@ -144,6 +208,12 @@ export function Gate({ status, onDone }: { status: Status; onDone: () => Promise
         )}
       </div>
       <div className="muted small">Forgot it? Run <code>usk recover</code> with your recovery phrase.</div>
+      {ready === "on" && onStop && (
+        <div className="muted small">
+          Something looks wrong?{" "}
+          <button className="link" disabled={busy} onClick={() => void onStop()}>Stop the tools too</button>. Nothing can use a key until you unlock.
+        </div>
+      )}
     </div>
   );
 }

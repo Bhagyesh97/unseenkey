@@ -57,6 +57,8 @@ rpassword = "7"
 dirs = "7"
 # Loopback only: no TLS feature, so no second crypto stack (rustls/ring) in the tree.
 ureq = { version = "3", default-features = false, features = ["json"] }
+# Adding one table to a config file someone else wrote, with the rest left as it is.
+toml_edit = "0.25"
 
 # broker: scrubbing and encodings
 aho-corasick = "1"

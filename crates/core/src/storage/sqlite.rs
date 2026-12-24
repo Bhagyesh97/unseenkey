@@ -154,6 +154,34 @@ impl SqliteStorage {
         Ok(out)
     }
 
+    /// Write a complete copy of the vault file at `src` to `dest`, which must
+    /// not exist. Safe while another process has the vault open and is
+    /// writing to it: the copy is one consistent moment, including what is
+    /// still in the write-ahead log, which a plain file copy would miss.
+    /// The copy is as encrypted as the original.
+    pub fn copy_to(src: &Path, dest: &Path) -> Result<(), StorageError> {
+        if dest.exists() {
+            return Err(StorageError::Backend(format!(
+                "{} already exists",
+                dest.display()
+            )));
+        }
+        let dest_text = dest
+            .to_str()
+            .ok_or_else(|| StorageError::Backend("the destination path is not text".into()))?;
+        let conn = Connection::open_with_flags(
+            src,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(backend)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))
+            .map_err(backend)?;
+        conn.execute("VACUUM INTO ?1", [dest_text])
+            .map_err(backend)?;
+        restrict_permissions(dest);
+        Ok(())
+    }
+
     /// An in-memory SQLite database (for tests of the SQL layer itself).
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory().map_err(backend)?;

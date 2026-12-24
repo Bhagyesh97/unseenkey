@@ -1,7 +1,7 @@
 //! Start and stop the daemon.
 
 use crate::api;
-use crate::guard::{ingress_guard, require_token};
+use crate::guard::{ingress_guard, ready_gate, require_token};
 use crate::paths::VaultPaths;
 use crate::proxy;
 use crate::state::AppState;
@@ -212,6 +212,15 @@ fn allowed_hosts(addr: SocketAddr) -> HashSet<String> {
 
 /// Open the vault (locked), bind the loopback socket and start serving.
 pub async fn serve(opts: ServeOptions) -> Result<Running, ServeError> {
+    serve_with(opts, Box::new(crate::ready::OsSealer)).await
+}
+
+/// [`serve`] with the stay-ready key sealed by `sealer` in place of the
+/// operating system (tests, which run on platforms without one).
+pub async fn serve_with(
+    opts: ServeOptions,
+    sealer: Box<dyn crate::ready::Sealer>,
+) -> Result<Running, ServeError> {
     let requested: SocketAddr = opts
         .listen
         .parse()
@@ -277,6 +286,7 @@ pub async fn serve(opts: ServeOptions) -> Result<Running, ServeError> {
     let (events, _) = broadcast::channel(64);
     let state = Arc::new(AppState {
         vault: Mutex::new(vault),
+        ready: crate::ready::Ready::new(&VaultPaths::from_vault_file(&opts.vault_path), sealer),
         token_hash: token.hash(),
         owner_tokens: RwLock::new(Vec::new()),
         allowed_hosts: allowed_hosts(addr),
@@ -386,16 +396,27 @@ pub async fn serve(opts: ServeOptions) -> Result<Running, ServeError> {
             axum::routing::delete(api::callers_remove),
         )
         .route("/settings", axum::routing::patch(api::patch_settings))
+        .route("/ready", post(api::ready_on).delete(api::ready_off))
+        .route("/ready/open", post(api::ready_open))
         .route("/shutdown", post(api::shutdown))
+        // The token is checked first (the layer added last runs first): only
+        // a caller holding it can make a stay-ready vault open.
+        .route_layer(from_fn_with_state(state.clone(), ready_gate))
         .route_layer(from_fn_with_state(state.clone(), require_token));
 
-    let app = Router::new()
-        .route("/healthz", get(api::healthz))
+    // The routes that use a key. A handle can only be checked against an
+    // open vault, so here the stay-ready opening comes before any check.
+    let broker = Router::new()
         .route("/p/{preset}", any(proxy::proxy))
         // AWS JSON and query protocols POST to the endpoint root: `/p/aws/`.
         .route("/p/{preset}/", any(proxy::proxy))
         .route("/p/{preset}/{*rest}", any(proxy::proxy))
         .route("/mcp", post(crate::mcp::mcp_http).get(crate::mcp::mcp_get))
+        .route_layer(from_fn_with_state(state.clone(), ready_gate));
+
+    let app = Router::new()
+        .route("/healthz", get(api::healthz))
+        .merge(broker)
         .nest("/v1", v1)
         .fallback(api::not_found)
         .layer(axum::middleware::from_fn(read_body))

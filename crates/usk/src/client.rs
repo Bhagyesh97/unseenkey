@@ -345,8 +345,21 @@ impl Client {
     /// The unlock also yields the owner token, so a command that unlocked
     /// needs no second prompt for an owner-only action.
     pub fn ensure_unlocked(&self) -> Result<(), CliError> {
-        if !self.is_locked()? {
+        let status = self.get("/v1/status")?;
+        if !status["locked"].as_bool().unwrap_or(true) {
             return Ok(());
+        }
+        // In the stay-ready mode the vault opens without the password. That
+        // makes nobody the owner: `ensure_owner` still asks when it matters.
+        if status["ready"] == "on"
+            && self
+                .post("/v1/ready/open", serde_json::json!({}))
+                .is_ok_and(|r| r["locked"] == false)
+        {
+            return Ok(());
+        }
+        if status["ready"] == "held" {
+            eprintln!("The vault was locked by you or by an incident, so it stays locked until you unlock it.");
         }
         let tries = if uio::is_tty() { 3 } else { 1 };
         for attempt in 1..=tries {

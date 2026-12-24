@@ -78,6 +78,28 @@ pub fn is_background(method: &axum::http::Method, path: &str) -> bool {
         )
 }
 
+/// Requests that must not open a vault in the stay-ready mode: the ones
+/// clients make on a timer (or the idle lock would be undone a moment after
+/// it fired), and the ones about the lock itself.
+pub fn leaves_vault_locked(method: &axum::http::Method, path: &str) -> bool {
+    is_background(method, path)
+        || matches!(
+            path,
+            "/v1/lock" | "/lock" | "/v1/unlock" | "/unlock" | "/v1/shutdown" | "/shutdown"
+        )
+        || (method == axum::http::Method::GET
+            && matches!(path, "/v1/unlock-methods" | "/unlock-methods"))
+}
+
+/// In the stay-ready mode, open the vault for a request that needs it (see
+/// [`crate::ready`]). A no-op when the mode is off.
+pub async fn ready_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !leaves_vault_locked(req.method(), req.uri().path()) {
+        crate::ready::open_if_ready(&state).await;
+    }
+    next.run(req).await
+}
+
 /// Require `Authorization: Bearer <session token>` on management routes (INV-3).
 pub async fn require_token(
     State(state): State<Arc<AppState>>,
@@ -127,5 +149,30 @@ mod idle_tests {
         assert!(!is_background(&Method::GET, "/v1/secrets"));
         assert!(!is_background(&Method::GET, "/v1/audit"));
         assert!(!is_background(&Method::POST, "/v1/unlock"));
+    }
+
+    #[test]
+    fn polling_and_lock_requests_do_not_open_a_ready_vault() {
+        use super::leaves_vault_locked;
+        for (m, p) in [
+            (Method::GET, "/v1/status"),
+            (Method::GET, "/status"),
+            (Method::GET, "/approvals"),
+            (Method::POST, "/lock"),
+            (Method::POST, "/v1/unlock"),
+            (Method::POST, "/shutdown"),
+            (Method::GET, "/unlock-methods"),
+        ] {
+            assert!(leaves_vault_locked(&m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            (Method::POST, "/p/openai/v1/chat/completions"),
+            (Method::POST, "/mcp"),
+            (Method::GET, "/secrets"),
+            (Method::POST, "/confirm"),
+            (Method::POST, "/ready/open"),
+        ] {
+            assert!(!leaves_vault_locked(&m, p), "{m} {p}");
+        }
     }
 }

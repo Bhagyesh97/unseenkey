@@ -67,7 +67,7 @@ usk log                           # every call, hash-chained
 usk mcp install
 ```
 
-It finds Claude Code, Claude Desktop, Cursor and Windsurf on your computer and connects them, makes the vault first if you don't have one, offers to add your first key, and checks that the connection answers. Run it again whenever you like; it changes nothing that already works. Then restart the tool and ask it what API keys it can use. It calls APIs through Unseenkey and never sees a key.
+It finds Claude Code, Claude Desktop, Cursor, Windsurf, VS Code and Codex on your computer and connects them, makes the vault first if you don't have one, offers to add your first key, and checks that the connection answers. Run it again whenever you like; it changes nothing that already works. Then restart the tool and ask it what API keys it can use. It calls APIs through Unseenkey and never sees a key.
 
 Claude Code also has a plugin, if you'd rather install it that way. Use the plugin or `usk mcp install`, not both, or Claude Code gets the tools twice. The plugin needs Unseenkey 0.1.7 or later.
 

@@ -9,6 +9,8 @@ const AI_TOOLS = [
   { id: "cursor", name: "Cursor" },
   { id: "claude-desktop", name: "Claude Desktop" },
   { id: "windsurf", name: "Windsurf" },
+  { id: "vscode", name: "VS Code" },
+  { id: "codex", name: "Codex" },
 ];
 
 /** `tick` changes on every daemon event: reload in place (see Secrets). */
@@ -291,7 +293,7 @@ function Protect({ callers, onDone, onCancel }: { callers: Caller[]; onDone: (id
       <h3>Next</h3>
       <ul className="steps">
         <li>Restart your app so it reads the updated <code>.env</code>.</li>
-        <li>{connected ? "Your AI tool is connected. " : "Connect your AI tool (Claude Code, Cursor) on the Agents page. "}When it works in this folder it sees only this project's keys.</li>
+        <li>{connected ? "Your AI tool is connected. " : "Connect your AI tool (Claude Code, Cursor) on the AI tools page. "}When it works in this folder it sees only this project's keys.</li>
       </ul>
       <div className="actions">
         <button className="primary" onClick={() => void onDone(step.project.id)}>Open project</button>

@@ -27,11 +27,13 @@ percent-encoding = { workspace = true }
 hex = { workspace = true, features = ["std"] }
 base64 = { workspace = true }
 
-# Session-lock and suspend notifications (see `platform.rs`, the crate's only `unsafe`).
+# Session-lock and suspend notifications, and DPAPI for the stay-ready unlock
+# (see `platform.rs`, the crate's only `unsafe`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Security_Cryptography",
   "Win32_System_LibraryLoader",
   "Win32_System_Power",
   "Win32_System_RemoteDesktop",
@@ -40,6 +42,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = { workspace = true }
+blake3 = { workspace = true }
 ureq = { workspace = true }
 # Tests reach into the vault file to make the audit log fail.
 rusqlite = { workspace = true }

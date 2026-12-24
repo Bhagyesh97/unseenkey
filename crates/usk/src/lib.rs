@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod backup;
 pub mod cli;
 pub mod client;
 pub mod daemon;

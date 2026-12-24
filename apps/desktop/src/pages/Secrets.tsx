@@ -97,7 +97,7 @@ function TestBanner({ t }: { t: TestResult }) {
 }
 
 /** Paste a key; Unseenkey works out the rest. Everything stays editable under "More options". */
-function AddSecret({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
+export function AddSecret({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
   const [value, setValue] = useState("");
   const [second, setSecond] = useState("");
   const [name, setName] = useState("");

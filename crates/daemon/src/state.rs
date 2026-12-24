@@ -312,6 +312,8 @@ impl UsageWindow {
 pub struct AppState {
     /// The vault, locked or unlocked.
     pub vault: Mutex<DaemonVault>,
+    /// The stay-ready unlock (see [`crate::ready`]).
+    pub ready: crate::ready::Ready,
     /// Hash of the session token.
     pub token_hash: Digest,
     /// Hashes of the owner tokens issued since the last lock. An owner token
@@ -482,6 +484,12 @@ impl AppState {
     /// the scrubber, notify subscribers. Shared by the API, the idle timer and
     /// the OS hooks. Returns whether anything changed.
     pub async fn lock_vault(&self, reason: &'static str) -> bool {
+        // The owner said lock, or an incident did: with the stay-ready mode on
+        // the vault must not open itself again. The idle, sleep and screen
+        // locks only clear the keys from memory until the next use.
+        if matches!(reason, "request" | "canary" | "anomaly") {
+            self.ready.hold();
+        }
         // A sign-in under way gets a moment to finish, so a refresh token the
         // provider just rotated is saved rather than lost. Not longer: locking
         // must not wait on someone else's server. A later one finds the vault

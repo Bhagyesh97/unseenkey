@@ -8,10 +8,10 @@ All responses are JSON. Errors: `{ "error": "<code>", "message": "…" }`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/status` | `{locked, vault_id, version, uptime_s, secrets, idle_lock_minutes, care, lock_on_sleep, lock_on_session_lock, mcp_allow_store, audit_lost}`. The five settings are what is in force: before the first unlock after a start, what the daemon was started with; from the unlock on, the vault's own (see `PATCH /v1/settings`). `audit_lost` counts the audit events that could not be written since the daemon started (0 when healthy); the log records the gap itself as `audit_gap` once it can be written again |
+| GET | `/v1/status` | `{locked, vault_id, version, uptime_s, secrets, idle_lock_minutes, care, lock_on_sleep, lock_on_session_lock, mcp_allow_store, ready, audit_lost}` (`ready`: `on`, `held`, `off` or `unsupported`). The five settings are what is in force: before the first unlock after a start, what the daemon was started with; from the unlock on, the vault's own (see `PATCH /v1/settings`). `audit_lost` counts the audit events that could not be written since the daemon started (0 when healthy); the log records the gap itself as `audit_gap` once it can be written again |
 | POST | `/v1/unlock` | body `{password}` or `{wrap_id, kek}`; returns `{ok, owner_token}`; rate limited (5/min) |
 | POST | `/v1/confirm` | same body as `/v1/unlock`, on an unlocked vault: checks the credential without touching the lock and returns `{ok, owner_token}`; shares the unlock rate limit. The owner token goes in `X-Usk-Owner` on the routes marked **owner** below; it lives in the client's memory and every lock invalidates it |
-| POST | `/v1/lock` | |
+| POST | `/v1/lock` | Locks until the owner unlocks. `{"ready": "keep"}` with the stay-ready unlock on locks the owner's view only (audit reason `view`): keys leave memory and owner tokens die, and the vault opens again when a tool needs a key. Returns `{ok, ready}` |
 | GET | `/v1/secrets` | metadata list (no values) |
 | POST | `/v1/secrets` | `{name, type, value \| fields, provider?, upstreams?, tags?}` |
 | GET | `/v1/secrets/{id}` | metadata + policy summary + handles |
@@ -35,6 +35,8 @@ All responses are JSON. Errors: `{ "error": "<code>", "message": "…" }`.
 | GET/PATCH/DELETE | `/v1/projects/{id\|name}` | PATCH `{name?, paths?, cap_per_day?, notes?}` (`cap_per_day: null` removes the limit); DELETE keeps the secrets and handles |
 | POST | `/v1/projects/{ref}/secrets` | `{secret}` adds a secret; `DELETE /v1/projects/{ref}/secrets/{secret}` takes it out (it stays in the vault) |
 | GET/POST/DELETE | `/v1/unlock-methods`, `/v1/unlock-methods/{id}` | device unlock methods (Windows Hello); POST (enrolling) and DELETE are **owner**, and both need an unlocked vault; `POST /v1/unlock` and `/v1/confirm` also take `{wrap_id, kek}` |
+| POST/DELETE | `/v1/ready` | **owner**, vault unlocked. Turn the stay-ready unlock on or off ([11](11-implementation-plan.md#stay-ready-unlock)): `{ok, ready}`; `ready_unsupported` (501) where the OS cannot seal a key to the user |
+| POST | `/v1/ready/open` | Opens the vault if the stay-ready unlock is on and no lock is being held; `{locked, ready}`. Never returns an owner token |
 | GET | `/v1/callers` / POST / DELETE | manage MCP clients. POST `{name, replace?}` needs an unlocked vault and returns the client's token once; a new name needs only the session token, an existing one answers 409 `caller_exists` unless `replace` is set and the **owner** token is sent (the new token keeps everything approved for that name). A name the owner removed answers 409 `caller_removed` on the same terms, so a tool that registers itself cannot undo a disconnect. Audited as `caller_registered`, `caller_replaced`, `caller_removed`; each emits a `caller_changed` event |
 | GET | `/v1/callers-removed` | names the owner disconnected |
 | GET | `/v1/audit?since=&kind=&limit=&latest=` | decrypted events for the owner; `latest=true` gives the newest |
@@ -106,6 +108,9 @@ usk run --with VAR=name [...] -- <cmd…>   inject secrets into a child's enviro
 usk secret set <name> [--allow-injection bool] [--no-scrub bool] [--notes …] [--tag …] [--upstream host] [--provider id]   # hosts are normalised (https://host/path → host); a new provider brings its hosts
 usk care [relaxed|balanced|strict]   show or set how careful the access Unseenkey hands out by itself is
 usk settings [--idle-lock <minutes>] [--lock-on-sleep on|off] [--lock-on-screen-lock on|off] [--agents-may-store on|off]   show or change when the vault locks and whether AI tools may add keys; changing asks for the vault password; kept in the vault, not in config.toml
+usk ready [on|off]                   show, or turn on or off, the stay-ready unlock: the vault opens by itself when a tool needs a key; on and off ask for the password
+usk backup <file>                    save an encrypted copy of the vault (works while the service runs); the file must not exist
+usk restore <file> [--yes]           put a copy back; the service stops and the vault it replaces is kept beside it
 usk secret test <name>             one read-only request to the key's provider: works / refused / unclear
 usk secret replace <name> [--stdin]   new value under the same name (a rotated key); handles keep working; asks for the vault password (piped input: password line first, then the value)
 usk guard scan [.env]            which lines look like secrets, and which can become handles
@@ -116,7 +121,7 @@ usk project ls | show [name] | attach <p> <secret>… | detach <p> <secret>… |
 usk project set <p> [--name n] [--path dir]… [--cap N | --no-cap] [--notes …]
 usk handle create <secret> --project <p>   the handle's requests count toward the project's daily limit
 usk mcp --client <name>          stdio MCP bridge to the daemon's /mcp (what the clients' configs run); registers <name> itself when it has no token
-usk mcp install [claude-code|claude-desktop|cursor|windsurf|all|custom-name]   connect one client, or with no name every client found; on a terminal, or with --new-vault, also makes the vault
+usk mcp install [claude-code|claude-desktop|cursor|windsurf|vscode|codex|all|custom-name]   connect one client, or with no name every client found; on a terminal, or with --new-vault, also makes the vault
 usk daemon restart                                                            run the daemon of this version; the vault locks
 usk mcp clients | usk mcp remove <name>
 usk approvals                    requests waiting for you (proxied calls parked on approval, MCP access requests)
@@ -144,6 +149,22 @@ Server name `unseenkey`. Transports: stdio (`usk mcp`) and `http://127.0.0.1:739
 ```json
 { "mcpServers": { "unseenkey": { "command": "usk", "args": ["mcp", "--client", "cursor"] } } }
 ```
+
+Two clients keep their servers in another shape, and get the same command and arguments in it. VS Code reads `mcp.json` in its user folder (`%APPDATA%\Code\User` on Windows, `~/Library/Application Support/Code/User` on macOS, `~/.config/Code/User` on Linux), with the servers under `servers` and a `type`:
+
+```json
+{ "servers": { "unseenkey": { "type": "stdio", "command": "usk", "args": ["mcp", "--client", "vscode"] } } }
+```
+
+Codex reads `config.toml` in `~/.codex` (or in `CODEX_HOME` when that is set). Only the `unseenkey` table is added or replaced; the other settings, tables and comments stay as they were written:
+
+```toml
+[mcp_servers.unseenkey]
+command = "usk"
+args = ["mcp", "--client", "codex"]
+```
+
+A VS Code `mcp.json` with comments in it is not plain JSON, so it is left alone and the entry to add by hand is printed.
 
 A bridge with no token file registers its client itself with the session token (`POST /v1/callers {name}`), keeps the token in `<vault dir>/mcp/<client>.token` and carries on, so a config or plugin that runs it needs no install step. It never replaces: a name that is registered without its token, or that the owner removed, stays as it is, and the bridge says to run `usk mcp install <client>` (which asks for the password). Until it has a token (vault locked, no vault, name taken) it answers `initialize`, `ping` and the lists itself, adds the reason to the instructions, returns the reason as the result of every tool call, and tries again before each message. A token refused mid-session (replaced or removed) is re-read from the file once before the reason is given.
 
