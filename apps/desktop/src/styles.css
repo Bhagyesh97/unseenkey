@@ -322,3 +322,13 @@ details.tech[open] summary { margin-bottom: 6px; }
 .modal { width: min(420px, calc(100vw - 32px)); background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 22px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
 .modal h3 { margin: 0; }
 .modal .actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* ---------- first-run setup ---------- */
+.setup { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.setup-steps { list-style: none; margin: 0; padding: 0; display: flex; gap: 6px; flex-wrap: wrap; }
+.setup-steps li { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); font-size: 12.5px; }
+.setup-steps li button { color: var(--muted); }
+.setup-steps li.now { border-color: var(--accent); background: var(--accent-soft); }
+.setup-steps li.now button { color: var(--text); font-weight: 600; }
+.setup-steps li.past button { color: var(--ok); }
+.setup .rows .row { cursor: default; }

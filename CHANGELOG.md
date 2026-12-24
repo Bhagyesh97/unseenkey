@@ -2,6 +2,16 @@
 
 The top section of this file becomes the release notes when a `v*` tag is pushed.
 
+## 0.2.0 — not released yet
+
+- **Stay ready for AI tools** (`usk ready on`, Windows). The vault opens by itself when a tool needs a key: after a restart, and after the idle, sleep and screen locks, which now only clear the keys from memory until the next use. No password is asked. Seeing a key, approving a request and changing a rule or a setting still ask for your password or Windows Hello, as before. `usk lock`, a canary and an incident lock keep the vault locked until you unlock it yourself. It is off unless you turn it on, and `usk ready off` undoes it. **What it costs:** the key that opens the vault is kept on your computer, protected by your Windows account, so a program running as you could use it to open the vault at any time; without this mode such a program has to catch the vault unlocked. macOS and Linux do not have it yet.
+- **The app can be locked for you while your AI tools keep working.** With keys kept ready (Settings, "Keys ready for your AI tools"), the app shows "Locked for you" until you unlock it, also when the service has opened the vault for a tool. Its Lock button closes the app only. "Stop everything now" in Settings, "Stop the tools too" on the locked screen, the tray's "Lock vault" and `usk lock` stop the tools as well, until you unlock.
+- **VS Code and Codex connect too.** `usk mcp install` now finds them next to Claude Code, Claude Desktop, Cursor and Windsurf, or name one: `usk mcp install vscode`, `usk mcp install codex`. The app's list of tools has both. VS Code gets an entry in the `mcp.json` of its user folder; Codex gets one table in `~/.codex/config.toml`, and the rest of that file, comments included, stays as you wrote it. A VS Code `mcp.json` with comments in it is left alone, and you are shown the entry to add yourself.
+- **First-run setup in the app.** A new vault opens a short guide: add a key, connect your AI tool (the ones found on this computer are listed first), choose whether keys stay ready for your tools, and copy a first prompt to try. Every step can be skipped, and Settings opens the guide again. The recovery phrase screen now asks for three of the words instead of a tick box.
+- **Backup.** `usk backup <file>` and "Save a backup copy" in the app's Settings write an encrypted copy of the vault, also while the service is running. `usk restore <file>` puts one back and keeps the vault it replaces beside it. The copy opens with the password the vault had when it was made, or with the recovery phrase.
+- **A way to tell us what is broken.** Settings has a link to the project's discussions. Unseenkey has no telemetry, so this is how it hears from you.
+- The app's pages are named more plainly: "Access" and "AI tools".
+
 ## 0.1.11 — 2026-11-23
 
 Maintenance. Nothing changes in what the vault stores or in how a key is used.

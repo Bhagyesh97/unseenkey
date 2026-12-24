@@ -24,6 +24,7 @@ clap = { workspace = true }
 rpassword = { workspace = true }
 dirs = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
+toml_edit = { workspace = true }
 zeroize = { workspace = true }
 ureq = { workspace = true }
 percent-encoding = { workspace = true }

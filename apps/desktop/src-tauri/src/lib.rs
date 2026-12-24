@@ -64,6 +64,28 @@ fn err_string(e: usk::io::CliError) -> String {
     format!("{}: {}", e.kind, e.message)
 }
 
+/// Prove the owner with `credential` (a password, or a device method and its
+/// key) and keep the owner token. A locked vault is unlocked. One that is
+/// already open, as the stay-ready unlock leaves it for the tools, is only
+/// confirmed. If it locks between the two calls, the unlock is tried.
+fn open_as_owner(data: &AppData, c: &Client, credential: Value) -> Result<(), String> {
+    let locked = c
+        .get("/v1/status")
+        .map(|s| s["locked"].as_bool().unwrap_or(true))
+        .unwrap_or(true);
+    let r = if locked {
+        c.post("/v1/unlock", credential)
+    } else {
+        match c.post("/v1/confirm", credential.clone()) {
+            Err(e) if e.kind == "vault_locked" => c.post("/v1/unlock", credential),
+            r => r,
+        }
+    }
+    .map_err(err_string)?;
+    data.remember_owner(&r);
+    Ok(())
+}
+
 /// Confirm the owner through Windows Hello, when it is enrolled: the daemon
 /// gets the KEK Hello derives and answers with an owner token. `Ok(false)`
 /// when Hello is not available for this vault; the UI then asks for the
@@ -111,6 +133,14 @@ fn confirm_owner(state: tauri::State<'_, AppData>, password: String) -> Result<(
 #[tauri::command(async)]
 fn status(state: tauri::State<'_, AppData>) -> Result<Value, String> {
     let daemon = Client::try_connect(&state.paths).and_then(|c| c.get("/v1/status").ok());
+    // Every owner token dies with a lock. The event says so too; this covers
+    // an event that was missed.
+    if daemon
+        .as_ref()
+        .is_none_or(|d| d["locked"].as_bool().unwrap_or(true))
+    {
+        state.set_owner(None);
+    }
     let exists = state.paths.vault.exists()
         && SqliteStorage::open(&state.paths.vault)
             .ok()
@@ -120,6 +150,9 @@ fn status(state: tauri::State<'_, AppData>) -> Result<Value, String> {
         "vault_path": state.paths.vault.display().to_string(),
         "vault_exists": exists,
         "daemon": daemon,
+        // Whether this app has proved the owner since the last lock. With the
+        // stay-ready unlock on, an open vault alone does not show the pages.
+        "owner": state.owner().is_some(),
         "app_version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -155,11 +188,7 @@ fn create_vault(state: tauri::State<'_, AppData>, password: String) -> Result<Va
 #[tauri::command(async)]
 fn unlock(state: tauri::State<'_, AppData>, password: String) -> Result<(), String> {
     let c = client(&state)?;
-    let r = c
-        .post("/v1/unlock", json!({ "password": password }))
-        .map_err(err_string)?;
-    state.remember_owner(&r);
-    Ok(())
+    open_as_owner(&state, &c, json!({ "password": password }))
 }
 
 /// Stop whatever daemon serves the vault and start this app's own. Used when
@@ -182,11 +211,19 @@ fn restart_daemon(state: tauri::State<'_, AppData>) -> Result<(), String> {
         .map_err(err_string)
 }
 
+/// Lock the vault. With `keep_ready` and the stay-ready unlock on, this
+/// closes the owner's view only: the tools can still use keys. Without it
+/// the vault stays locked for everything until the owner unlocks.
 #[tauri::command(async)]
-fn lock(state: tauri::State<'_, AppData>) -> Result<(), String> {
+fn lock(state: tauri::State<'_, AppData>, keep_ready: bool) -> Result<(), String> {
     state.set_owner(None);
     if let Some(c) = Client::try_connect(&state.paths) {
-        c.post("/v1/lock", json!({})).map_err(err_string)?;
+        let body = if keep_ready {
+            json!({ "ready": "keep" })
+        } else {
+            json!({})
+        };
+        c.post("/v1/lock", body).map_err(err_string)?;
     }
     Ok(())
 }
@@ -260,6 +297,42 @@ fn install_mcp(state: tauri::State<'_, AppData>, client: String) -> Result<Strin
     Ok(format!(
         "Registered {client} and wrote its MCP config. Restart {client}, then ask it to list your unseenkey secrets."
     ))
+}
+
+/// The AI tools Unseenkey can connect, and the ones that look installed on
+/// this computer: each leaves a folder of its own in the user's profile.
+/// Nothing is opened or read; only whether the folder is there.
+#[tauri::command(async)]
+fn tools() -> Value {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(std::path::PathBuf::from);
+    // Where applications keep their settings.
+    let settings = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home.as_ref()
+            .map(|h| h.join("Library").join("Application Support"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+    };
+    let in_home = |p: &str| home.as_ref().is_some_and(|h| h.join(p).exists());
+    let in_settings = |p: &str| settings.as_ref().is_some_and(|s| s.join(p).exists());
+    let found: Vec<&str> = usk::mcp::CLIENTS
+        .iter()
+        .copied()
+        .filter(|c| match *c {
+            "claude-code" => in_home(".claude") || in_home(".claude.json"),
+            "claude-desktop" => in_settings("Claude"),
+            "cursor" => in_home(".cursor"),
+            "windsurf" => in_home(".codeium/windsurf"),
+            "vscode" => in_settings("Code"),
+            "codex" => in_home(".codex"),
+            _ => false,
+        })
+        .collect();
+    json!({ "all": usk::mcp::CLIENTS, "found": found })
 }
 
 #[tauri::command(async)]
@@ -436,14 +509,11 @@ fn device_unlock(state: tauri::State<'_, AppData>) -> Result<(), String> {
         .ok_or_else(|| "not_found: Windows Hello is not enabled for this vault".to_string())?;
     let salt = unb64_32(m["salt"].as_str().unwrap_or_default())?;
     let kek = hello::derive_kek(&vault_id, &salt)?;
-    let r = c
-        .post(
-            "/v1/unlock",
-            json!({ "wrap_id": m["id"], "kek": b64(kek.expose()) }),
-        )
-        .map_err(err_string)?;
-    state.remember_owner(&r);
-    Ok(())
+    open_as_owner(
+        &state,
+        &c,
+        json!({ "wrap_id": m["id"], "kek": b64(kek.expose()) }),
+    )
 }
 
 /// Remove the Windows Hello enrollment (vault must be unlocked). The owner's
@@ -502,20 +572,41 @@ fn log_line(state: tauri::State<'_, AppData>, message: String) {
     }
 }
 
+/// Save a backup copy of the vault to `path`, which must not exist yet. The
+/// copy is as encrypted as the vault and opens with the same password.
+#[tauri::command(async)]
+fn backup_vault(state: tauri::State<'_, AppData>, path: String) -> Result<(), String> {
+    usk::backup::backup(&state.paths, std::path::Path::new(&path))
+        .map(|_| ())
+        .map_err(err_string)
+}
+
 /// Open the releases page, for downloading the installer by hand when the
 /// built-in update fails. The URL is fixed; the UI cannot open anything else.
 #[tauri::command]
 fn open_releases() -> Result<(), String> {
-    const URL: &str = "https://github.com/Bhagyesh97/unseenkey/releases/latest";
-    let (program, args): (&str, &[&str]) = if cfg!(windows) {
-        ("rundll32", &["url.dll,FileProtocolHandler", URL])
+    open_url("https://github.com/Bhagyesh97/unseenkey/releases/latest")
+}
+
+/// Open the page where people say what is broken or missing. There is no
+/// telemetry, so this is the only way the project hears from its users.
+#[tauri::command]
+fn open_feedback() -> Result<(), String> {
+    open_url("https://github.com/Bhagyesh97/unseenkey/discussions")
+}
+
+/// Open one of this file's fixed addresses in the browser.
+fn open_url(url: &'static str) -> Result<(), String> {
+    let (program, before): (&str, &[&str]) = if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
     } else if cfg!(target_os = "macos") {
-        ("open", &[URL])
+        ("open", &[])
     } else {
-        ("xdg-open", &[URL])
+        ("xdg-open", &[])
     };
     let mut child = std::process::Command::new(program)
-        .args(args)
+        .args(before)
+        .arg(url)
         .spawn()
         .map_err(|e| e.to_string())?;
     std::thread::spawn(move || child.wait());
@@ -618,6 +709,7 @@ pub fn run() {
             confirm_owner,
             presets,
             install_mcp,
+            tools,
             guard_scan,
             guard_fix,
             env_files,
@@ -627,10 +719,14 @@ pub fn run() {
             device_unlock,
             device_unlock_remove,
             log_line,
-            open_releases
+            backup_vault,
+            open_releases,
+            open_feedback
         ])
         .setup(move |app| {
             let open = MenuItem::with_id(app, "open", "Open Unseenkey", true, None::<&str>)?;
+            // The tray's lock stops everything, the tools too: it is the one
+            // to reach for when something looks wrong.
             let lock_item = MenuItem::with_id(app, "lock", "Lock vault", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &lock_item, &quit])?;

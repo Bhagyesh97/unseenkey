@@ -56,6 +56,10 @@ Names, tags, provider and notes are encrypted too (a separate record encrypted u
 
 `XChaCha20-Poly1305(KEK, nonce, VK, aad="usk/vk/" || kek_kind || vault_id)`.
 
+### The stay-ready wrap
+
+With the stay-ready unlock on ([D-31](02-brainstorm-and-decisions.md#d-31-stay-ready-unlock)) the header carries one more device wrap, of kind `ready`. Its KEK is 32 random bytes that never derive from anything the user knows. The operating system seals the KEK to the signed-in user (Windows: `CryptProtectData`, user scope, UI forbidden) with the context `"usk/ready/v1/" || vault_id || "/" || wrap_id` as additional entropy, and the sealed bytes are kept in `ready.bin` beside the vault. The wrap is as strong as the user's OS account and no stronger: a program running as that user can have the OS open it. Turning the mode off removes the wrap from the header and deletes the file; turning it on again makes a new KEK.
+
 ## Vault file format (native)
 
 SQLite database `vault.db` with:

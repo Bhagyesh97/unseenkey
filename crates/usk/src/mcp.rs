@@ -14,7 +14,14 @@ use std::time::{Duration, Instant};
 use unseenkey_daemon::VaultPaths;
 
 /// Clients we know how to configure.
-pub const CLIENTS: &[&str] = &["claude-code", "claude-desktop", "cursor", "windsurf"];
+pub const CLIENTS: &[&str] = &[
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "windsurf",
+    "vscode",
+    "codex",
+];
 
 fn token_path(paths: &VaultPaths, client: &str) -> PathBuf {
     paths.mcp.join(format!("{client}.token"))
@@ -51,6 +58,8 @@ fn display_name(client: &str) -> &str {
         "claude-desktop" => "Claude Desktop",
         "cursor" => "Cursor",
         "windsurf" => "Windsurf",
+        "vscode" => "VS Code",
+        "codex" => "Codex",
         other => other,
     }
 }
@@ -177,63 +186,195 @@ fn output_within(mut cmd: Command, stdin: Option<&str>, limit: Duration) -> Resu
     })
 }
 
-/// The `mcpServers.unseenkey` entry for a client.
-fn server_entry(exe: &Path, args: &[String]) -> Value {
+/// The `unseenkey` entry for a client: what it runs, and with what. VS Code
+/// also wants to be told that it is a program to run.
+fn server_entry(client: &str, exe: &Path, args: &[String]) -> Value {
+    if client == "vscode" {
+        return json!({ "type": "stdio", "command": exe.to_string_lossy(), "args": args });
+    }
     json!({ "command": exe.to_string_lossy(), "args": args })
+}
+
+/// The name a client's JSON config keeps its servers under.
+fn servers_key(client: &str) -> &'static str {
+    if client == "vscode" {
+        "servers"
+    } else {
+        "mcpServers"
+    }
+}
+
+/// The entry as a table for Codex's `config.toml`.
+fn codex_table(entry: &Value) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    table["command"] = toml_edit::value(entry["command"].as_str().unwrap_or_default());
+    let args: toml_edit::Array = entry["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    table["args"] = toml_edit::value(args);
+    table
+}
+
+/// The entry as someone would add it to a config by hand.
+fn by_hand(client: &str, entry: &Value) -> String {
+    if client == "codex" {
+        return format!("[mcp_servers.unseenkey]\n{}", codex_table(entry))
+            .trim_end()
+            .to_string();
+    }
+    serde_json::to_string_pretty(&json!({ servers_key(client): { "unseenkey": entry } }))
+        .unwrap_or_default()
+}
+
+/// A client's config, read but not changed: JSON for most, TOML for Codex.
+enum Config {
+    Json(Value),
+    Toml(toml_edit::DocumentMut),
 }
 
 /// A client's config as it stands, without changing anything. A file that
 /// cannot be read and written safely is an error here, before a token is
 /// replaced. Only a file that is not there counts as empty.
-fn read_config(path: &Path, entry: &Value) -> Result<Value, CliError> {
+fn read_config(client: &str, path: &Path, entry: &Value) -> Result<Config, CliError> {
     let refuse = |why: String| {
-        let by_hand = json!({ "mcpServers": { "unseenkey": entry } });
         CliError::general(format!(
             "{} cannot be edited safely: {why}. It was left as it was. Fix the file, or add this to it yourself:\n{}",
             path.display(),
-            serde_json::to_string_pretty(&by_hand).unwrap_or_default()
+            by_hand(client, entry)
         ))
     };
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(refuse(format!("it cannot be read ({e})"))),
     };
     // Replacing a file needs only its folder, so ask about the file itself: one
     // that is read-only or someone else's has been set that way for a reason.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| refuse(format!("it cannot be written ({e})")))?;
-    if text.trim().is_empty() {
-        return Ok(json!({}));
+    if path.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| refuse(format!("it cannot be written ({e})")))?;
     }
-    let root: Value =
-        serde_json::from_str(&text).map_err(|e| refuse(format!("it is not valid JSON ({e})")))?;
+    if client == "codex" {
+        let doc: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|e| refuse(format!("it is not valid TOML ({e})")))?;
+        if doc.get("mcp_servers").is_some_and(|s| !s.is_table_like()) {
+            return Err(refuse("its mcp_servers is not a table".into()));
+        }
+        return Ok(Config::Toml(doc));
+    }
+    if text.trim().is_empty() {
+        return Ok(Config::Json(json!({})));
+    }
+    // VS Code itself reads a file with comments; we cannot write one back with
+    // them still in it, so it is refused like any other file we cannot parse.
+    let root: Value = serde_json::from_str(&text).map_err(|e| {
+        refuse(format!(
+            "it is not plain JSON ({e}); a comment or a comma after the last item is enough for that"
+        ))
+    })?;
     if !root.is_object() {
         return Err(refuse("it is not a JSON object".into()));
     }
-    if root.get("mcpServers").is_some_and(|s| !s.is_object()) {
-        return Err(refuse("its mcpServers is not a JSON object".into()));
+    let key = servers_key(client);
+    if root.get(key).is_some_and(|s| !s.is_object()) {
+        return Err(refuse(format!("its {key} is not a JSON object")));
     }
-    Ok(root)
+    Ok(Config::Json(root))
+}
+
+/// Is `item` exactly our entry: the same program, the same arguments, no more?
+fn codex_entry_is(item: &toml_edit::Item, entry: &Value) -> bool {
+    let Some(table) = item.as_table_like() else {
+        return false;
+    };
+    let args: Option<Vec<&str>> = table
+        .get("args")
+        .and_then(toml_edit::Item::as_array)
+        .map(|a| a.iter().filter_map(toml_edit::Value::as_str).collect());
+    let ours: Vec<&str> = entry["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    table.len() == 2
+        && table.get("command").and_then(toml_edit::Item::as_str) == entry["command"].as_str()
+        && args.is_some_and(|a| a == ours)
+}
+
+/// Put our table in a `config.toml` that [`read_config`] accepted; `false` when
+/// it is there already. Everything else in the file stays as it was written,
+/// comments included.
+fn set_codex_entry(doc: &mut toml_edit::DocumentMut, entry: &Value) -> bool {
+    use toml_edit::Item;
+    if doc
+        .get("mcp_servers")
+        .and_then(|s| s.get("unseenkey"))
+        .is_some_and(|item| codex_entry_is(item, entry))
+    {
+        return false;
+    }
+    let ours = codex_table(entry);
+    let servers = doc.entry("mcp_servers").or_insert_with(|| {
+        // No `[mcp_servers]` line of its own, only `[mcp_servers.unseenkey]`.
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    match servers {
+        Item::Table(servers) => match servers.get_mut("unseenkey") {
+            // An entry of ours stays where it is in the file.
+            Some(Item::Table(old)) => {
+                old.clear();
+                old.extend(ours.iter().map(|(k, v)| (k, v.clone())));
+            }
+            _ => {
+                servers.insert("unseenkey", Item::Table(ours));
+            }
+        },
+        // `mcp_servers = { ... }` on one line.
+        other => {
+            if let Some(inline) = other.as_inline_table_mut() {
+                inline.insert("unseenkey", ours.into_inline_table().into());
+            }
+        }
+    }
+    true
 }
 
 /// Add our entry to a config [`read_config`] accepted, replacing the file in one
 /// step so a crash cannot leave it half written. A file that already has this
 /// entry is not touched. A link stays a link, and the file keeps its permissions:
 /// other servers' entries can hold API keys.
-fn write_config(path: &Path, mut root: Value, entry: Value) -> Result<(), CliError> {
-    if root["mcpServers"]["unseenkey"] == entry {
-        return Ok(());
-    }
-    root.as_object_mut()
-        .unwrap()
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .unwrap()
-        .insert("unseenkey".into(), entry);
+fn write_config(client: &str, path: &Path, config: Config, entry: Value) -> Result<(), CliError> {
+    let text = match config {
+        Config::Json(mut root) => {
+            let key = servers_key(client);
+            if root[key]["unseenkey"] == entry {
+                return Ok(());
+            }
+            root.as_object_mut()
+                .unwrap()
+                .entry(key)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap()
+                .insert("unseenkey".into(), entry);
+            serde_json::to_string_pretty(&root).unwrap_or_default()
+        }
+        Config::Toml(mut doc) => {
+            if !set_codex_entry(&mut doc, &entry) {
+                return Ok(());
+            }
+            doc.to_string()
+        }
+    };
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if is_link {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -247,10 +388,7 @@ fn write_config(path: &Path, mut root: Value, entry: Value) -> Result<(), CliErr
         |e: std::io::Error| CliError::general(format!("cannot write {}: {e}", path.display()));
     let tmp = target.with_extension("usk-tmp");
     let replaced = (|| {
-        write_token(
-            &tmp,
-            &serde_json::to_string_pretty(&root).unwrap_or_default(),
-        )?;
+        write_token(&tmp, &text)?;
         if let Ok(existing) = std::fs::metadata(&target) {
             std::fs::set_permissions(&tmp, existing.permissions()).map_err(cannot)?;
         }
@@ -260,6 +398,32 @@ fn write_config(path: &Path, mut root: Value, entry: Value) -> Result<(), CliErr
         let _ = std::fs::remove_file(&tmp);
     }
     replaced
+}
+
+/// The arguments a client's config runs our entry with, if it has one.
+fn config_args(client: &str, path: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if client == "codex" {
+        let doc: toml_edit::DocumentMut = text.parse().ok()?;
+        let args = doc.get("mcp_servers")?.get("unseenkey")?.get("args")?;
+        return Some(
+            args.as_array()?
+                .iter()
+                .filter_map(|a| a.as_str().map(String::from))
+                .collect(),
+        );
+    }
+    let root: Value = serde_json::from_str(&text).ok()?;
+    let args = root
+        .get(servers_key(client))?
+        .get("unseenkey")?
+        .get("args")?;
+    Some(
+        args.as_array()?
+            .iter()
+            .filter_map(|a| a.as_str().map(String::from))
+            .collect(),
+    )
 }
 
 fn config_path(client: &str, home: Option<&Path>) -> Option<PathBuf> {
@@ -276,6 +440,12 @@ fn config_path(client: &str, home: Option<&Path>) -> Option<PathBuf> {
             home.map(Path::to_path_buf).or_else(dirs::home_dir),
             &[".codeium", "windsurf", "mcp_config.json"],
         ),
+        // The default profile's folder; VS Code calls the file "user configuration".
+        "vscode" => (
+            home.map(Path::to_path_buf).or_else(dirs::config_dir),
+            &["Code", "User", "mcp.json"],
+        ),
+        "codex" => (codex_home(home), &["config.toml"]),
         _ => return None,
     };
     let mut p = base?;
@@ -285,6 +455,17 @@ fn config_path(client: &str, home: Option<&Path>) -> Option<PathBuf> {
     Some(p)
 }
 
+/// Where Codex keeps its files: `CODEX_HOME` when that is set, else `~/.codex`.
+fn codex_home(home: Option<&Path>) -> Option<PathBuf> {
+    match home {
+        Some(h) => Some(h.join(".codex")),
+        None => std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".codex"))),
+    }
+}
+
 /// The clients installed on this machine that we know how to configure.
 fn detect(home: Option<&Path>) -> Vec<&'static str> {
     let in_home = |rest: &[&str]| {
@@ -292,10 +473,12 @@ fn detect(home: Option<&Path>) -> Vec<&'static str> {
             .or_else(dirs::home_dir)
             .is_some_and(|h| rest.iter().fold(h, |p, r| p.join(r)).is_dir())
     };
-    let desktop = home
-        .map(Path::to_path_buf)
-        .or_else(dirs::config_dir)
-        .is_some_and(|d| d.join("Claude").is_dir());
+    let in_config = |name: &str| {
+        home.map(Path::to_path_buf)
+            .or_else(dirs::config_dir)
+            .is_some_and(|d| d.join(name).is_dir())
+    };
+    let desktop = in_config("Claude");
     let mut found = Vec::new();
     if find_program("claude").is_some() {
         found.push("claude-code");
@@ -308,6 +491,12 @@ fn detect(home: Option<&Path>) -> Vec<&'static str> {
     }
     if in_home(&[".codeium", "windsurf"]) || find_program("windsurf").is_some() {
         found.push("windsurf");
+    }
+    if in_config("Code") || find_program("code").is_some() {
+        found.push("vscode");
+    }
+    if codex_home(home).is_some_and(|d| d.is_dir()) || find_program("codex").is_some() {
+        found.push("codex");
     }
     found
 }
@@ -360,17 +549,10 @@ fn other_vault(
             PathBuf::from(path.trim().trim_matches('"'))
         })
     } else {
-        let text = std::fs::read_to_string(config_path(client, home)?).ok()?;
-        let root: Value = serde_json::from_str(&text).ok()?;
-        let args = root
-            .get("mcpServers")?
-            .get("unseenkey")?
-            .get("args")?
-            .as_array()?
-            .clone();
+        let args = config_args(client, &config_path(client, home)?)?;
         args.iter()
             .position(|a| a == "--vault")
-            .and_then(|i| args.get(i + 1)?.as_str().map(PathBuf::from))
+            .and_then(|i| args.get(i + 1).map(PathBuf::from))
     };
     let named = named.or_else(VaultPaths::default_vault_file)?;
     let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
@@ -703,10 +885,10 @@ fn install_one(
         std::env::current_exe().map_err(|e| CliError::general(format!("current exe: {e}")))?
     };
     let args = bridge_args(paths, client, cli)?;
-    let entry = server_entry(&exe, &args);
+    let entry = server_entry(client, &exe, &args);
     let config = config_path(client, home);
     if let Some(path) = &config {
-        read_config(path, &entry)?;
+        read_config(client, path, &entry)?;
     }
 
     let keeps_token = read_token(paths, client).is_some_and(|t| c.mcp_token_works(&t));
@@ -742,13 +924,12 @@ fn install_one(
         },
         (_, Some(path)) => {
             // Read again: the password prompt can wait a long time.
-            write_config(&path, read_config(&path, &entry)?, entry)?;
+            write_config(client, &path, read_config(client, &path, &entry)?, entry)?;
             println!("{name}: {state} ({})", path.display());
         }
         _ => println!(
             "{name}: {state}. No known config location; add this to its MCP settings:\n{}",
-            serde_json::to_string_pretty(&json!({ "mcpServers": { "unseenkey": entry } }))
-                .unwrap_or_default()
+            by_hand(client, &entry)
         ),
     }
     if cli {
@@ -782,7 +963,7 @@ pub fn clients(paths: &VaultPaths, json_out: bool) -> Result<(), CliError> {
     }
     let items = list.as_array().cloned().unwrap_or_default();
     if items.is_empty() {
-        println!("No MCP clients. Register one with `usk mcp install cursor` (or claude-code, claude-desktop, windsurf).");
+        println!("No MCP clients. Register one with `usk mcp install cursor` (or claude-code, claude-desktop, windsurf, vscode, codex).");
         return Ok(());
     }
     for i in items {
@@ -1024,6 +1205,21 @@ pub fn bridge(paths: &VaultPaths, client: &str) -> Result<(), CliError> {
 mod tests {
     use super::*;
 
+    /// The JSON a config was read as.
+    fn json_of(config: Result<Config, CliError>) -> Value {
+        match config {
+            Ok(Config::Json(root)) => root,
+            Ok(Config::Toml(_)) => panic!("read as TOML"),
+            Err(e) => panic!("{}", e.message),
+        }
+    }
+
+    /// Read a config and write our entry to it, as an install does.
+    fn install_entry(client: &str, path: &Path, entry: Value) {
+        let config = read_config(client, path, &entry).unwrap_or_else(|e| panic!("{}", e.message));
+        write_config(client, path, config, entry).unwrap_or_else(|e| panic!("{}", e.message));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_config_runs_the_link_on_path_not_the_versioned_folder() {
@@ -1054,12 +1250,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entry = json!({ "command": "usk" });
         // Reading fails for a reason other than the file not being there.
-        let e = read_config(dir.path(), &entry).unwrap_err();
+        let e = read_config("cursor", dir.path(), &entry).err().unwrap();
         assert!(e.message.contains("cannot be read"), "{}", e.message);
         // Not UTF-8: UTF-16 with a mark, as PowerShell 5.1's `>` writes it.
         let path = dir.path().join("mcp.json");
         std::fs::write(&path, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
-        let e = read_config(&path, &entry).unwrap_err();
+        let e = read_config("cursor", &path, &entry).err().unwrap();
         assert!(e.message.contains("left as it was"), "{}", e.message);
         // Read-only: it was set that way for a reason, whatever the folder allows.
         std::fs::write(&path, "{}").unwrap();
@@ -1068,7 +1264,7 @@ mod tests {
         {
             perms.set_readonly(true);
             std::fs::set_permissions(&path, perms.clone()).unwrap();
-            let refused = read_config(&path, &entry);
+            let refused = read_config("cursor", &path, &entry);
             perms.set_readonly(false);
             std::fs::set_permissions(&path, perms).unwrap();
             // Root writes to anything; the point stands for everyone else.
@@ -1076,12 +1272,13 @@ mod tests {
                 && (std::env::var("USER").as_deref() == Ok("root")
                     || std::env::var("HOME").as_deref() == Ok("/root"));
             if !is_root {
-                assert!(refused.unwrap_err().message.contains("cannot be written"));
+                let e = refused.err().expect("a read-only file is refused");
+                assert!(e.message.contains("cannot be written"), "{}", e.message);
             }
         }
         // Not there at all is the one case that is simply empty.
         assert_eq!(
-            read_config(&dir.path().join("none.json"), &entry).unwrap(),
+            json_of(read_config("cursor", &dir.path().join("none.json"), &entry)),
             json!({})
         );
     }
@@ -1093,7 +1290,7 @@ mod tests {
         let entry = json!({ "command": "usk" });
         let text = "{\n\n  \"mcpServers\": { \"unseenkey\": { \"command\": \"usk\" } }\n}\n";
         std::fs::write(&path, text).unwrap();
-        write_config(&path, read_config(&path, &entry).unwrap(), entry).unwrap();
+        install_entry("cursor", &path, entry);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
@@ -1109,7 +1306,7 @@ mod tests {
         let link = dir.path().join("mcp.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        write_config(&link, read_config(&link, &entry).unwrap(), entry).unwrap();
+        install_entry("cursor", &link, entry);
 
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
@@ -1140,7 +1337,7 @@ mod tests {
         let entry = json!({ "command": "usk", "args": ["mcp", "--client", "cursor"] });
         for bad in ["{ // a comment\n}", "[]", r#"{"mcpServers": []}"#] {
             std::fs::write(&path, bad).unwrap();
-            let e = read_config(&path, &entry).unwrap_err();
+            let e = read_config("cursor", &path, &entry).err().unwrap();
             assert!(e.message.contains("left as it was"), "{}", e.message);
             assert!(e.message.contains("--client"), "{}", e.message);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
@@ -1150,12 +1347,155 @@ mod tests {
             r#"{"mcpServers": {"other": {"command": "x"}}, "theme": 1}"#,
         )
         .unwrap();
-        let root = read_config(&path, &entry).unwrap();
-        write_config(&path, root, entry).unwrap();
+        install_entry("cursor", &path, entry);
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after["theme"], 1);
         assert_eq!(after["mcpServers"]["other"]["command"], "x");
         assert_eq!(after["mcpServers"]["unseenkey"]["command"], "usk");
         assert!(!path.with_extension("usk-tmp").exists());
+    }
+
+    #[test]
+    fn vs_code_keeps_its_servers_under_servers_and_is_told_the_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path("vscode", Some(dir.path())).unwrap();
+        assert!(path.ends_with(Path::new("Code").join("User").join("mcp.json")));
+        let args = ["mcp", "--client", "vscode"].map(String::from);
+        let entry = server_entry("vscode", Path::new("usk"), &args);
+        assert_eq!(
+            entry,
+            json!({ "type": "stdio", "command": "usk", "args": ["mcp", "--client", "vscode"] })
+        );
+        // The other clients' entries have no type.
+        assert!(server_entry("cursor", Path::new("usk"), &args)
+            .get("type")
+            .is_none());
+
+        // No file and no folder yet: both are made.
+        install_entry("vscode", &path, entry.clone());
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, json!({ "servers": { "unseenkey": entry } }));
+
+        // A file with other servers and inputs keeps them.
+        std::fs::write(
+            &path,
+            r#"{"servers": {"other": {"type": "http", "url": "https://example.com/mcp"},
+                "unseenkey": {"type": "stdio", "command": "old", "args": []}},
+                "inputs": [{"id": "key", "type": "promptString"}]}"#,
+        )
+        .unwrap();
+        install_entry("vscode", &path, entry.clone());
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["servers"]["other"]["url"], "https://example.com/mcp");
+        assert_eq!(after["inputs"][0]["id"], "key");
+        assert_eq!(after["servers"]["unseenkey"], entry);
+        assert!(after.get("mcpServers").is_none());
+        assert_eq!(
+            config_args("vscode", &path).unwrap(),
+            ["mcp", "--client", "vscode"]
+        );
+
+        // Again: nothing to change, so the file is not written.
+        let text = std::fs::read_to_string(&path).unwrap();
+        install_entry("vscode", &path, entry);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_vs_code_config_with_comments_is_refused_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let entry =
+            json!({ "type": "stdio", "command": "usk", "args": ["mcp", "--client", "vscode"] });
+        let text = "{\n  // my servers\n  \"servers\": { \"other\": { \"command\": \"x\" } }\n}\n";
+        std::fs::write(&path, text).unwrap();
+        let e = read_config("vscode", &path, &entry).err().unwrap();
+        assert!(e.message.contains("a comment"), "{}", e.message);
+        assert!(e.message.contains("left as it was"), "{}", e.message);
+        // What to add by hand is under VS Code's own name for it.
+        assert!(e.message.contains("\"servers\""), "{}", e.message);
+        assert!(!e.message.contains("mcpServers"), "{}", e.message);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn codex_gets_a_table_and_the_rest_of_its_config_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path("codex", Some(dir.path())).unwrap();
+        assert!(path.ends_with(Path::new(".codex").join("config.toml")));
+        let args = [
+            "--vault",
+            r"C:\Users\me\a vault.db",
+            "mcp",
+            "--client",
+            "codex",
+        ]
+        .map(String::from);
+        let entry = server_entry("codex", Path::new(r"C:\Program Files\usk.exe"), &args);
+        let ours = |text: &str| {
+            let doc: toml_edit::DocumentMut = text.parse().unwrap();
+            let table = &doc["mcp_servers"]["unseenkey"];
+            assert_eq!(table["command"].as_str(), Some(r"C:\Program Files\usk.exe"));
+            assert!(codex_entry_is(table, &entry), "{text}");
+        };
+
+        // No file and no folder yet: both are made.
+        install_entry("codex", &path, entry.clone());
+        let fresh = std::fs::read_to_string(&path).unwrap();
+        assert!(fresh.starts_with("[mcp_servers.unseenkey]\n"), "{fresh}");
+        ours(&fresh);
+        assert_eq!(config_args("codex", &path).unwrap(), args);
+
+        // A config with settings, comments and other servers keeps every line.
+        let before = "# my settings\nmodel = \"gpt-5\"   # the big one\n\n[mcp_servers.other]\ncommand = \"npx\"\nargs = [\"-y\", \"other\"]\n\n[mcp_servers.other.env]\nKEY = \"x\"\n\n[profiles.fast]\nmodel = \"small\"\n";
+        std::fs::write(&path, before).unwrap();
+        install_entry("codex", &path, entry.clone());
+        let merged = std::fs::read_to_string(&path).unwrap();
+        for line in before.lines() {
+            assert!(merged.contains(line), "{line:?} is gone from:\n{merged}");
+        }
+        ours(&merged);
+        let doc: toml_edit::DocumentMut = merged.parse().unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["other"]["env"]["KEY"].as_str(),
+            Some("x")
+        );
+        assert_eq!(doc["profiles"]["fast"]["model"].as_str(), Some("small"));
+
+        // Again: nothing to change, so the file is not written.
+        install_entry("codex", &path, entry.clone());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), merged);
+
+        // An entry of ours that runs something else is replaced, and only it.
+        let stale = merged.replace("usk.exe", "old.exe");
+        assert_ne!(stale, merged);
+        std::fs::write(&path, &stale).unwrap();
+        install_entry("codex", &path, entry.clone());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), merged);
+        assert!(!path.with_extension("usk-tmp").exists());
+    }
+
+    #[test]
+    fn a_codex_config_that_cannot_be_edited_is_refused_with_the_table_to_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let entry = json!({ "command": "usk", "args": ["mcp", "--client", "codex"] });
+        for bad in ["model = \n", "mcp_servers = 1\n"] {
+            std::fs::write(&path, bad).unwrap();
+            let e = read_config("codex", &path, &entry).err().unwrap();
+            assert!(e.message.contains("left as it was"), "{}", e.message);
+            assert!(
+                e.message.contains("[mcp_servers.unseenkey]\ncommand = \"usk\"\nargs = [\"mcp\", \"--client\", \"codex\"]"),
+                "{}",
+                e.message
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        // Servers written on one line get ours on that line.
+        std::fs::write(&path, "mcp_servers = { other = { command = \"x\" } }\n").unwrap();
+        install_entry("codex", &path, entry.clone());
+        let doc: toml_edit::DocumentMut = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(doc["mcp_servers"]["other"]["command"].as_str(), Some("x"));
+        assert!(codex_entry_is(&doc["mcp_servers"]["unseenkey"], &entry));
     }
 }

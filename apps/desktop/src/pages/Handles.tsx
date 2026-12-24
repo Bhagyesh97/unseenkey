@@ -61,7 +61,7 @@ export function Handles({ tick }: { tick: number }) {
     <div className="split">
       <section className="list-pane">
         <header className="pane-head">
-          <h2>Agent access</h2>
+          <h2>Access</h2>
           <button className="primary" onClick={() => setCreating(true)}>+ Give access</button>
         </header>
         <p className="muted small">Who can use which key, and what they may do with it. Tools get a stand-in instead of the real key; it only works through this computer, only on the key's websites, and only within these rules.</p>

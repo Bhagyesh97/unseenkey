@@ -2424,6 +2424,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -2633,6 +2634,7 @@ version = "0.1.11"
 dependencies = [
  "axum",
  "base64",
+ "blake3",
  "dirs",
  "hex",
  "percent-encoding",
@@ -2712,6 +2714,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "unseenkey-core",

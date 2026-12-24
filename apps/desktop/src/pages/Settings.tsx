@@ -8,7 +8,7 @@ const CARE = [
   { id: "strict", title: "Strict", text: "Each provider's cautious default, often read only. Best when you share keys with other people." },
 ];
 
-export function Settings({ status, onLock, updater }: { status: Status; onLock: () => Promise<void>; updater: Updater }) {
+export function Settings({ status, onLock, onChange, onSetup, updater }: { status: Status; onLock: (everything?: boolean) => Promise<void>; onChange: () => Promise<void>; onSetup: () => void; updater: Updater }) {
   const [path, setPath] = useState(".env");
   const [scan, setScan] = useState<{ line: number; key: string; detected: string | null; fixable: boolean }[] | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -95,9 +95,42 @@ export function Settings({ status, onLock, updater }: { status: Status; onLock: 
     setLockAfter(null);
     setSwitches({});
   }, [status.daemon?.locked]);
+
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const saveBackup = async () => {
+    setBackupMsg(null);
+    try {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const day = new Date().toISOString().slice(0, 10);
+      const path = await save({ title: "Save a backup copy of your vault", defaultPath: `unseenkey-backup-${day}.db` });
+      if (!path) return;
+      await api.backupVault(path);
+      setBackupMsg(`Saved to ${path}. It opens with the password you have today, or with your recovery phrase.`);
+    } catch (e) {
+      setBackupMsg((e as Error).message);
+    }
+  };
+
+  // Keys kept ready for AI tools (the stay-ready unlock).
+  const ready = status.daemon?.ready;
+  const [readyBusy, setReadyBusy] = useState(false);
+  const [readyMsg, setReadyMsg] = useState<string | null>(null);
+  const setReady = async (on: boolean) => {
+    setReadyBusy(true);
+    setReadyMsg(null);
+    try {
+      await (on ? api.readyOn() : api.readyOff());
+      setReadyMsg(on ? "On. From now on your AI tools can use keys without you unlocking first." : "Off. The key kept on this computer was deleted; the vault opens only with your password or Windows Hello.");
+    } catch (e) {
+      setReadyMsg((e as Error).message);
+    } finally {
+      setReadyBusy(false);
+      await onChange();
+    }
+  };
   return (
     <div className="single">
-      <header className="pane-head"><h2>Settings</h2></header>
+      <header className="pane-head"><h2>Settings</h2><button className="link" onClick={onSetup}>Open the setup guide</button></header>
       <section className="section">
       <h3>How careful should Unseenkey be?</h3>
       <p className="muted small">This decides what AI tools may do with your keys when they first use them. Whatever you pick, a key only ever goes to its own provider, never shows up in an AI tool's answers, and every use is in Activity.</p>
@@ -113,7 +146,7 @@ export function Settings({ status, onLock, updater }: { status: Status; onLock: 
       <p className="muted small">In a terminal: <code>usk care {care}</code></p>
 
       <h3>Locking</h3>
-      <p className="muted small">A locked vault hands out no keys until you unlock it again.</p>
+      <p className="muted small">{ready === "on" ? "Keys are kept ready for your AI tools (below), so these locks close this app and clear the keys from memory; a tool that needs a key still gets to use it." : "A locked vault hands out no keys until you unlock it again."}</p>
       <div className="row-main">
         <span>Lock when not used for</span>
         <select value={String(lockAfter ?? status.daemon?.idle_lock_minutes ?? 15)} disabled={!status.daemon || status.daemon.locked} onChange={(e) => void saveLock(Number(e.target.value))}>
@@ -130,6 +163,38 @@ export function Settings({ status, onLock, updater }: { status: Status; onLock: 
         <input type="checkbox" checked={isOn("lock_on_session_lock")} disabled={fixed("lock_on_session_lock")} onChange={(e) => void saveSwitch("lock_on_session_lock", e.target.checked)} />
         Lock when you lock Windows
       </label>
+
+      {ready !== undefined && (
+        <>
+          <h3>Keys ready for your AI tools</h3>
+          {ready === "unsupported" ? (
+            <p className="muted small">Not available on this system yet. For now it works on Windows.</p>
+          ) : (
+            <>
+              <p className="muted small">
+                {ready === "off"
+                  ? "Off. Your AI tools can use keys only while the vault is unlocked, so you unlock after every restart and every lock."
+                  : "On. The vault opens by itself when a tool needs a key, also after a restart. The tool still never sees the key. Seeing a key, approving a request and changing anything still ask for your password or Windows Hello."}
+              </p>
+              <p className="muted small">
+                <b>What it costs:</b> the key that opens the vault is kept on this computer, protected by your Windows account. A harmful program running as you could use it to read your keys at any time, not only while the vault is unlocked. Another Windows account, another computer or a stolen disk still gets nothing.
+              </p>
+              <div className="actions">
+                {ready === "off" ? (
+                  <button className="primary" disabled={readyBusy} onClick={() => void setReady(true)}>Keep keys ready for my tools</button>
+                ) : (
+                  <>
+                    <button disabled={readyBusy} onClick={() => void setReady(false)}>Turn off</button>
+                    <button className="danger" disabled={readyBusy} title="Nothing can use a key until you unlock" onClick={() => void onLock(true)}>Stop everything now</button>
+                  </>
+                )}
+              </div>
+              {readyMsg && <p className="muted small">{readyMsg}</p>}
+              <p className="muted small">In a terminal: <code>usk ready {ready === "off" ? "on" : "off"}</code></p>
+            </>
+          )}
+        </>
+      )}
 
       <h3>Adding keys</h3>
       <label className="check">
@@ -172,6 +237,22 @@ export function Settings({ status, onLock, updater }: { status: Status; onLock: 
       {device && !device.available && status.daemon?.locked && <p className="muted small">Unlock the vault to change this.</p>}
       {deviceMsg && <pre className="snippet">{deviceMsg}</pre>}
 
+      </section>
+      <section className="section">
+      <h3>Backup</h3>
+      <p className="muted small">All your keys live in one file on this computer. If the disk dies, they are gone unless you kept a copy. A backup copy is locked the same way the vault is, so it is safe to keep on a USB stick or in cloud storage. Keep your recovery phrase somewhere else.</p>
+      <div className="actions">
+        <button onClick={() => void saveBackup()}>Save a backup copy…</button>
+      </div>
+      {backupMsg && <p className="muted small">{backupMsg}</p>}
+      <p className="muted small">To put a copy back: <code>usk restore &lt;file&gt;</code> in a terminal. The vault it replaces is kept beside it.</p>
+      </section>
+      <section className="section">
+      <h3>Tell us what is broken or missing</h3>
+      <p className="muted small">Unseenkey sends nothing about you or how you use it, so the only way it gets better is when you say so.</p>
+      <div className="actions">
+        <button onClick={() => void api.openFeedback()}>Ask a question or report a problem</button>
+      </div>
       </section>
       <section className="section">
       <h3>Updates</h3>

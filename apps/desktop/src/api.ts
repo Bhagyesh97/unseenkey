@@ -22,9 +22,17 @@ export interface Status {
     lock_on_session_lock?: boolean;
     /** Whether AI tools may add keys to the vault. */
     mcp_allow_store?: boolean;
+    /**
+     * Keys kept ready for AI tools: `on` (a locked vault opens when a tool
+     * needs a key), `held` (on, but locked until you unlock), `off`, or
+     * `unsupported` on this system. Missing from a service older than 0.2.0.
+     */
+    ready?: "on" | "held" | "off" | "unsupported";
     /** Activity events that could not be written since the service started. */
     audit_lost?: number;
   };
+  /** Whether this app has confirmed it is you since the last lock. */
+  owner?: boolean;
   app_version: string;
 }
 
@@ -196,7 +204,13 @@ export const api = {
   status: () => wrap(invoke<Status>("status")),
   createVault: (password: string) => wrap(invoke<{ vault_id: string; words: string[] }>("create_vault", { password })),
   unlock: (password: string) => wrap(invoke<void>("unlock", { password })),
-  lock: () => wrap(invoke<void>("lock")),
+  /**
+   * Lock. With `keepReady`, and keys kept ready for AI tools, only your own
+   * view closes; without it everything stops until you unlock.
+   */
+  lock: (keepReady = false) => wrap(invoke<void>("lock", { keepReady })),
+  readyOn: () => api.call<{ ready: NonNullable<Status["daemon"]>["ready"] }>("POST", "/v1/ready"),
+  readyOff: () => api.call<{ ready: NonNullable<Status["daemon"]>["ready"] }>("DELETE", "/v1/ready"),
   call: <T = Json>(method: string, path: string, body?: Json) =>
     withOwner(() => wrap(invoke<T>("api", { method, path, body: body ?? null }))),
   secrets: () => api.call<SecretMeta[]>("GET", "/v1/secrets"),
@@ -208,10 +222,16 @@ export const api = {
     api.call<AuditEvent[]>("GET", `/v1/audit?latest=true&limit=${limit}`),
   presets: () => wrap(invoke<Preset[]>("presets")),
   installMcp: (client: string) => wrap(invoke<string>("install_mcp", { client })),
+  /** The AI tools Unseenkey can connect (`all`) and the ones that look installed here (`found`). */
+  tools: () => wrap(invoke<{ all: string[]; found: string[] }>("tools")),
   callers: () => api.call<{ name: string; caller: string; last_seen_at: number | null }[]>("GET", "/v1/callers"),
   guardScan: (path: string) => wrap(invoke<EnvFinding[]>("guard_scan", { path })),
   guardFix: (path: string, project?: string) => wrap(invoke<string>("guard_fix", { path, project: project ?? null })),
   restartDaemon: () => wrap(invoke<void>("restart_daemon")),
+  /** Save an encrypted copy of the vault to a file that does not exist yet. */
+  backupVault: (path: string) => wrap(invoke<void>("backup_vault", { path })),
+  /** Open the page for questions, problems and ideas in the browser. */
+  openFeedback: () => wrap(invoke<void>("open_feedback")),
   envFiles: (dir: string) => wrap(invoke<string[]>("env_files", { dir })),
   projects: () => api.call<Project[]>("GET", "/v1/projects"),
   projectForDir: (dir: string) => api.call<Project[]>("GET", `/v1/projects?dir=${encodeURIComponent(dir)}`).then((l) => l[0] ?? null),

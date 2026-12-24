@@ -119,6 +119,8 @@ Assumes one experienced developer full-time (with AI assistance), or a two-perso
 
 ## Phase 3 — Cloud: accounts, sync, delegation (Weeks 18–29)
 
+> **Proposed change of order (2026-12-18, not approved):** build delegation first as a server the owner runs, without accounts, sync or a hosted broker, and offer the hosted version afterwards. See [16](16-team-server.md) and D-30. The milestones below are the original plan.
+
 ### M3.1 Accounts and sync (Weeks 18–21)
 - `cloud-accounts` (passkeys, devices), `cloud-sync` (ciphertext records, versions, conflicts), client `sync` module, `usk cloud *`.
 - Web app skeleton (WASM core, unlock, list, dashboards).
@@ -167,6 +169,67 @@ Goal: an AI tool can be connected with one command, from a Claude Code plugin or
 5. **The macOS test flake. Fixed in 0.1.7.** Daemon tests on the macOS runner failed now and then with "Invalid argument (os error 22)" while reading a reply. Two causes: ureq's `.timeout()` set the socket timeout before every read, which macOS refuses once the peer has shut the connection; and the daemon answered some requests without reading their body, so hyper reset the connection when the body arrived. The CLI now sets its timeouts once per request, and the daemon reads every body first.
 
 **Done:** a fresh Claude Code installs the plugin and calls an API through Unseenkey with no other setup than `usk init` and `usk add`; registering over an existing caller without the owner token is refused and audited; the server is listed at registry.modelcontextprotocol.io. Then: recommend the plugin to awesome-claude-code (it is Claude Code-specific), and automate the Scoop and Homebrew bumps.
+
+## Next release: 0.2.0, ready for the first users
+
+Re-planned on 2026-12-24. Two months after going public the project had no user outside its author, so 0.2.0 stops adding breadth and makes one path work without friction: a new person installs the app, their AI tool makes a real call within five minutes, and they are not asked to unlock again unless they want to see or change a key. The launch follows this release.
+
+| # | What | State |
+|---|---|---|
+| 1 | **Stay-ready unlock**: the vault opens by itself when a tool needs a key | Built on Windows: daemon, CLI, the app's switch and locked screen, and a step in first-run setup (below). Left: macOS and Linux |
+| 2 | **First-run setup** in the app (section B) | First version built 2026-12-24 (section B says what is in it and what is not) |
+| 3 | **One version on the machine** (section A), and a short connect timeout with one retry in the app's updater, which fails on networks where one of GitHub's addresses does not answer | Not built |
+| 4 | **A way to hear from users**: a feedback link in the app and in `usk`, GitHub Discussions on. There is no telemetry and there will be none, so this is the only channel | The app's Settings has the link (2026-12-24). Left: turning Discussions on for the repository, and a line in `usk` |
+| 5 | **Backup and export**: a tool that holds every key needs a way to keep a copy | Built 2026-12-24: `usk backup <file>`, `usk restore <file>`, "Save a backup copy" in the app's Settings. A backup is the encrypted vault file copied at one consistent moment (`VACUUM INTO`, so the write-ahead log is included); nothing is exported in the clear. A restore keeps the vault it replaces beside the new one |
+| 6 | **`usk mcp install` for VS Code and Codex** | Built 2026-12-24 (`vscode`: the `servers` object in the user profile's `mcp.json`; `codex`: a `[mcp_servers.unseenkey]` table in `~/.codex/config.toml`, the rest of the file kept as written). Not tried against an installed VS Code or Codex yet |
+
+Not in 0.2.0: CLI logins (section C, moved out), importers, the transparent proxy, the team server ([16](16-team-server.md)). Each waits for a user to ask, or for the delegation interviews.
+
+### Stay-ready unlock
+
+The problem, found by using it: the vault locks after 15 minutes, on sleep and on screen lock, and after every restart, and each time an AI tool stops working until the owner types the password. The settings could turn the first three off; nothing covered a restart.
+
+- **What the owner does:** `usk ready on`, once, confirmed with the password. `usk ready off` undoes it; `usk ready` and `usk status` show the state. Off by default.
+- **What changes:** a request that finds the vault locked opens it, with no prompt. That covers a restart of the machine or the service, and the idle, sleep and screen locks, which now clear the keys from memory until the next use instead of stopping the tools.
+- **What does not change:** revealing a value, approving a request, changing a policy or a setting and changing how the vault opens need an owner token, and an owner token still comes only from the password or Windows Hello. Opening the vault this way hands out none.
+- **A lock that is meant stays:** `usk lock`, the app's lock button, a canary and an incident response that locks are *held*. The vault then stays locked, across restarts too, until the owner unlocks with the password or a device credential.
+- **How:** a device wrap of kind `ready` in the vault header ([D-28](02-brainstorm-and-decisions.md#d-28-device-unlock-through-native-credentials-not-webauthn-prf)) whose key is random, sealed to the signed-in user by the operating system (Windows DPAPI) and kept in `ready.bin` beside the vault. Decision and trade-off in [D-31](02-brainstorm-and-decisions.md#d-31-stay-ready-unlock), threat in [04](04-threat-model.md).
+
+> **As built (2026-12-24), daemon, CLI and desktop app, Windows.** `crates/daemon/src/ready.rs` (the `Sealer` trait, `Ready`, `open_if_ready`), `platform::{seal_for_user, open_for_user}` (DPAPI, no prompt, context-bound), `guard::ready_gate` on the broker routes, `/mcp` and the management routes behind the session token (not on the polling routes, `/v1/lock`, `/v1/unlock` or `/v1/shutdown`), `POST`/`DELETE /v1/ready` (owner), `POST /v1/ready/open`, `ready` in `GET /v1/status` (`on`, `held`, `off`, `unsupported`), the hold in `AppState::lock_vault` with `ready.hold` on disk, `usk ready [on|off]`, and `Client::ensure_unlocked` using the mode before it asks for a password. The audit log records each opening as `unlock` with `method: "ready"`. Tests: `crates/daemon/tests/ready.rs` (eight, with a stand-in sealer so they run on every platform) and a DPAPI round trip in `platform.rs`. **Desktop app:** Settings has "Keys ready for your AI tools" (turn on, turn off, "Stop everything now", with the cost in words). With the mode on the app shows its pages only while it holds an owner token (`owner` in the app's `status` command), so a vault the service opened for a tool leaves the app on "Locked for you"; unlocking there confirms the owner when the vault is already open (`open_as_owner`). The app's Lock button sends `POST /v1/lock {"ready": "keep"}` (audit reason `view`, not held); "Stop everything now", "Stop the tools too" on the locked screen and the tray's "Lock vault" send the plain lock, which is held. Not done: the first-run step, macOS (Keychain) and Linux (Secret Service), where the switch and `usk ready on` say it is not available.
+
+### A. One version on the machine
+
+0.1.9 showed the problem: one PC had the app at 0.1.8, `usk` at 0.1.9 and a Claude Code entry pointing at a 0.1.2 build, all sharing one service, and a security fix does nothing until that service restarts.
+
+1. **The app ships `usk`.** The installers put the app's own `usk` on PATH (Windows: the install folder on the user PATH; macOS: an "Install command line tool" button that links into `/usr/local/bin`; deb/rpm: `/usr/bin/usk`). An app update is then a CLI update. If another `usk` comes first on PATH, the app says which and where.
+2. **`usk update`.** For a copy nobody manages (zip, install script, servers): read the same `latest.json` as the app, verify the minisign signature with the key the app pins, replace itself, restart the service. A copy owned by Scoop, Homebrew, winget, apt or rpm prints that manager's command instead. A copy that belongs to the app runs the app's updater, so one command updates both.
+3. **The service follows.** After any update, a service on older code restarts on the new one as soon as no request is under way (the vault locks; Windows Hello makes that one touch). The app checks this at start and after updating.
+4. **`usk doctor` lists every copy it can find** (PATH, app, MCP configs, the Claude Desktop bundle) with its version, and `usk mcp install` repoints configs at the current one.
+
+Nothing updates without saying so: a tool holding every key must not swap its own code silently. The Claude Desktop bundle updates through Claude Desktop and package managers on their own schedule; both are reported, not overridden.
+
+### B. First-run setup
+
+The flow is in [14](14-ux-flows.md#onboarding-desktop). Build it in this order: password and recovery check, first key with `.env` import, connect tools, test call, the rest.
+
+> **As built (2026-12-24), first version.** `apps/desktop/src/pages/Setup.tsx`: four steps, each skippable: add a key (the same paste box as the Keys page, with detection and the key test), connect an AI tool (the tools found on this computer first, by the folder each leaves in the user profile; the `tools` command in the app's Rust side), keep keys ready (the stay-ready unlock with its cost; left out where the system cannot do it), and a first prompt to copy. It opens by itself for an unlocked vault with no keys that has not been through it (remembered per vault in the app's own storage, not in the vault), and Settings opens it again. The recovery phrase screen asks for three of the 24 words instead of a tick box. Not built from the flow in 14: the password strength meter, restore and open-a-file on the welcome screen, the `.env` scan as a setup step (it stays on the Projects page), the in-app test call, the checklist on the Projects page, and resuming at the same step after closing the app.
+
+**Done:** a new user goes from installing the app to Claude Code making a real call through Unseenkey without opening a terminal, in under 5 minutes, checked by watching five people try it (no telemetry).
+
+### C. CLI logins (moved out of 0.2.0)
+
+Not scheduled. Nobody has asked for it and it is the largest of the three parts; it comes back when a user does, or gives way to the team server ([16](16-team-server.md)).
+
+Goal: logins from CLIs such as Vercel, Wrangler, Supabase and `gh` live in the vault instead of on disk, and an AI tool can use them without seeing the token. The design, recipes and limits are in [15](15-cli-logins.md).
+
+1. **Prove it on real CLIs.** Nothing has run end to end yet, so this settles which CLIs are in.
+2. **`usk cli scan`.** Show which logins are on the machine, never a value.
+3. **`usk login` and restore mode.** Start with `gh`. The login is put back for one run, needs the password each time, and is wiped afterwards.
+4. **Handle mode.** Vercel, then Wrangler, then Supabase, each with a `cli` policy. The CLI gets a handle and the token stays in the vault.
+5. **`usk shell`.** A session where plain `vercel deploy` works, including for an AI tool started inside it.
+6. **Docs and app.** Threat model, broker and CLI reference, README, site; the app lists and deletes logins.
+
+**Done:** on a clean machine, `usk login vercel`, then `usk shell -- claude`, and Claude runs `vercel deploy`. The deployment succeeds, the token never reaches Claude's environment, and the log shows every request. `gh` works through restore and asks for the password.
 
 ## Suggested order of first commits (Phase 0/1 kickoff)
 

@@ -126,6 +126,21 @@ enum Command {
         #[arg(long, value_enum, default_value = "desktop")]
         profile: Profile,
     },
+    /// Save a backup copy of the vault to a file. The copy is as encrypted
+    /// as the vault and opens with the same password or recovery phrase.
+    Backup {
+        /// Where to write the copy. The file must not exist yet.
+        file: PathBuf,
+    },
+    /// Put a backup copy in the vault's place. The vault it replaces is kept
+    /// beside it.
+    Restore {
+        /// A file written by `usk backup`.
+        file: PathBuf,
+        /// Do not ask before replacing the vault.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show vault and daemon status.
     Status,
     /// Diagnose common problems.
@@ -147,7 +162,7 @@ enum Command {
         #[arg(default_value = "latest")]
         id: String,
     },
-    /// MCP server for Claude Code, Claude Desktop, Cursor and Windsurf.
+    /// MCP server for Claude Code, Claude Desktop, Cursor, Windsurf, VS Code and Codex.
     Mcp {
         /// Run the stdio bridge as this registered client (used by the tools' configs).
         #[arg(long)]
@@ -187,6 +202,14 @@ enum Command {
         /// Let AI tools add keys they come across to the vault.
         #[arg(long, value_name = "on|off")]
         agents_may_store: Option<OnOff>,
+    },
+    /// Stay ready for AI tools: let the vault open by itself when a tool
+    /// needs a key, with no password. Seeing or changing a key still asks
+    /// for you. Shows the state, or turns it on or off.
+    Ready {
+        /// Turn it on or off.
+        #[arg(value_name = "on|off")]
+        state: Option<OnOff>,
     },
     /// Group secrets by the code folder that uses them; agents started in a
     /// project's folder see only its secrets.
@@ -400,6 +423,50 @@ pub fn run() -> Result<(), CliError> {
         } => import(&paths, &from_env, all, dry_run),
         Command::Recover { profile: p } => recover(&paths, profile(p)),
         Command::Passwd { profile: p } => passwd(&paths, profile(p)),
+        Command::Backup { file } => {
+            let id = crate::backup::backup(&paths, &file)?;
+            if cli.json {
+                println!("{}", json!({ "file": file, "vault_id": id }));
+            } else {
+                println!("Saved a backup copy to {}.", file.display());
+                println!("It is encrypted like the vault and opens with the password you have today, or with your recovery phrase.");
+                println!("Put it back with: usk restore {}", file.display());
+            }
+            Ok(())
+        }
+        Command::Restore { file, yes } => {
+            if paths.vault.exists() && !yes {
+                if !uio::is_tty() {
+                    return Err(CliError::general(
+                        "this replaces the vault; run it in a terminal, or pass --yes",
+                    ));
+                }
+                println!(
+                    "This replaces the vault at {} with the copy in {}.",
+                    paths.vault.display(),
+                    file.display()
+                );
+                println!("The vault there now is kept beside it, and the Unseenkey service is stopped.");
+                if !uio::confirm("Replace the vault?")? {
+                    println!("Nothing was changed.");
+                    return Ok(());
+                }
+            }
+            let done = crate::backup::restore(&paths, &file)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "vault_id": done.vault_id, "previous": done.previous })
+                );
+            } else {
+                println!("Restored. The vault opens with the password it had when the copy was made.");
+                if let Some(p) = &done.previous {
+                    println!("The vault from before is at {}.", p.display());
+                }
+                println!("Unlock with: usk unlock");
+            }
+            Ok(())
+        }
         Command::Status => status(&paths, cli.json),
         Command::Doctor => doctor(&paths),
         Command::Presets => presets(cli.json),
@@ -420,11 +487,12 @@ pub fn run() -> Result<(), CliError> {
             (_, Some(McpAction::Remove { client })) => crate::mcp::remove(&paths, &client),
             (_, Some(McpAction::Clients)) => crate::mcp::clients(&paths, cli.json),
             (None, None) => Err(CliError::general(
-                "usage: usk mcp install [claude-code|claude-desktop|cursor|windsurf|all], usk mcp clients, usk mcp remove <client>, or usk mcp --client <name> (stdio bridge)",
+                "usage: usk mcp install [claude-code|claude-desktop|cursor|windsurf|vscode|codex|all], usk mcp clients, usk mcp remove <client>, or usk mcp --client <name> (stdio bridge)",
             )),
         },
         Command::Project { action } => crate::project::run(&paths, action, cli.json),
         Command::Care { level } => care(&paths, level.as_deref()),
+        Command::Ready { state } => ready(&paths, state, cli.json),
         Command::Settings {
             idle_lock,
             lock_on_sleep,
@@ -1287,6 +1355,13 @@ fn status(paths: &VaultPaths, json: bool) -> Result<(), CliError> {
         ),
         None => println!("daemon:  not running (starts on first use)"),
     }
+    match daemon_status.as_ref().and_then(|s| s["ready"].as_str()) {
+        Some("on") => println!("ready:   on (opens by itself when a tool needs a key)"),
+        Some("held") => {
+            println!("ready:   on, but locked by you or an incident until you run `usk unlock`")
+        }
+        _ => {}
+    }
     let lost = daemon_status
         .as_ref()
         .and_then(|s| s["audit_lost"].as_u64())
@@ -1978,7 +2053,7 @@ enum McpAction {
     /// Connect your AI tools: finds the ones on this computer, and on a terminal
     /// also makes the vault if there is none. Safe to run again.
     Install {
-        /// claude-code, claude-desktop, cursor, windsurf, all, or a custom name.
+        /// claude-code, claude-desktop, cursor, windsurf, vscode, codex, all, or a custom name.
         /// Leave it out to connect every tool found.
         client: Option<String>,
         /// Make a vault if there is none, even when not on a terminal (the password comes from stdin).
@@ -2145,6 +2220,61 @@ enum SecretAction {
 enum OnOff {
     On,
     Off,
+}
+
+/// `usk ready`: show the stay-ready unlock, or turn it on or off.
+fn ready(paths: &VaultPaths, change: Option<OnOff>, json: bool) -> Result<(), CliError> {
+    let c = Client::connect(paths, true)?;
+    match change {
+        None => {}
+        Some(OnOff::On) => {
+            if c.get("/v1/status")?["ready"] == "unsupported" {
+                return Err(CliError::general(
+                    "the stay-ready unlock is not available on this system yet (Windows only for now)",
+                ));
+            }
+            c.ensure_unlocked()?;
+            c.ensure_owner()?;
+            c.post("/v1/ready", json!({}))?;
+        }
+        Some(OnOff::Off) => {
+            c.ensure_unlocked()?;
+            c.ensure_owner()?;
+            c.delete("/v1/ready")?;
+        }
+    }
+    let state = c.get("/v1/status")?["ready"]
+        .as_str()
+        .unwrap_or("off")
+        .to_string();
+    if json {
+        println!("{}", json!({ "ready": state }));
+        return Ok(());
+    }
+    match state.as_str() {
+        "on" => {
+            println!("Stay ready: on.");
+            println!("The vault opens by itself when a tool needs a key, also after a restart. No password is asked.");
+            println!("Seeing a key, approving a request and changing a rule still ask for your password.");
+            println!("`usk lock`, a canary and an incident lock keep it locked until you unlock it yourself.");
+            if change.is_some() {
+                println!();
+                println!("What this costs: the key that opens the vault is kept on this computer, protected by your Windows account. A program running as you could use it to open the vault, at any time. Turn it off with `usk ready off`.");
+            }
+        }
+        "held" => {
+            println!("Stay ready: on, but the vault was locked by you or by an incident.");
+            println!("It stays locked until you unlock it: `usk unlock`.");
+        }
+        "unsupported" => {
+            println!("Stay ready: not available on this system yet (Windows only for now).");
+        }
+        _ => {
+            println!("Stay ready: off.");
+            println!("The vault opens only with your password or a device unlock. Turn it on with `usk ready on`.");
+        }
+    }
+    Ok(())
 }
 
 /// `usk settings`: show the owner's settings, or change the ones given.
