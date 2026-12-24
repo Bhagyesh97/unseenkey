@@ -9,8 +9,8 @@
   "devDependencies": {
     "animejs": "^4.5.0",
     "esbuild": "^0.28.2",
-    "three": "^0.187.0",
-    "wrangler": "^4.163.0"
+    "three": "^0.188.0",
+    "wrangler": "^4.176.2"
   },
   "overrides": {
     "undici": "7.30.1"
