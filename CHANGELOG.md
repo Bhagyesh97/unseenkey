@@ -11,6 +11,7 @@ The top section of this file becomes the release notes when a `v*` tag is pushed
 - **Backup.** `usk backup <file>` and "Save a backup copy" in the app's Settings write an encrypted copy of the vault, also while the service is running. `usk restore <file>` puts one back and keeps the vault it replaces beside it. The copy opens with the password the vault had when it was made, or with the recovery phrase.
 - **A way to tell us what is broken.** Settings has a link to the project's discussions. Unseenkey has no telemetry, so this is how it hears from you.
 - The app's pages are named more plainly: "Access" and "AI tools".
+- `serde_json` 1.0.157 and `serde` 1.0.230, for three advisories published on `serde_json` (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659) and a withdrawn `serde` release. This is the update the advisories ask for, not a fix for a known way to misuse Unseenkey.
 
 ## 0.1.11 — 2026-11-23
 
